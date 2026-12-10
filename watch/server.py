@@ -43,6 +43,8 @@ def mac_snapshot():
         "qwen4-v43-screen.md render-v*.jsonl; do [ -e \"$f\" ] && stat -f '%N|%m|%z' \"$f\"; done; "
         "echo ---DESKTOP---; cd ~/Desktop/minicpm5-dataset-fix/mac-supplement 2>/dev/null && "
         "for f in render-v*.jsonl; do [ -e \"$f\" ] && echo \"$f|$(wc -l < \"$f\")\"; done; "
+        "cd ~/code-agent-supplement 2>/dev/null && "
+        "for f in render-v*.jsonl; do [ -e \"$f\" ] && echo \"$f|$(wc -l < \"$f\")\"; done; "
         "echo ---LOGTAIL---; tail -c 400 ~/code-agent-supplement/codex-research-hunks.log 2>/dev/null | tr '\\n' ' '; "
         "echo; echo ---STOPPED---; cat ~/swarm-watch/STOPPED 2>/dev/null || echo NO"
     )
@@ -125,7 +127,15 @@ def build_state():
                           "Running the board; personal final verification is the last step", "active",
                           detail="muse (orchestrator)"))
     # Codex: rounds done per verdict files; research working if log fresh and no findings file
-    rounds = sorted(k for k in mf if k.startswith("codex-verify") and k.endswith(".md"))
+    import re as _re
+    _rfiles = [k for k in mf if k.startswith("codex-verify") and k.endswith(".md")]
+    _rnums = set()
+    for _k in _rfiles:
+        _m = _re.match(r"codex-verify(\d+)", _k)
+        _rnums.add(int(_m.group(1)) if _m else 1)
+    rounds = sorted(_rfiles, key=lambda k: (int(_re.match(r"codex-verify(\d+)", k).group(1)) if _re.match(r"codex-verify(\d+)", k) else 1, k))
+    codex_rounds_out = (f"round {max(_rnums)} latest · {len(_rnums)} rounds · {len(_rfiles)} verdicts"
+                        if _rfiles else "")
     research_done = "codex-research-hunks.md" in mf
     research_working = ("codex-research-hunks.log" in mf and not research_done
                         and now - mf.get("codex-research-hunks.log", {}).get("mtime", 0) < 600)
@@ -134,7 +144,7 @@ def build_state():
                   if research_working else "Audit rounds complete" if rounds else "Standing by")
     members.append(member("codex", "Codex", "codex", "Grounding & verification team",
                           codex_task, codex_status,
-                          output=", ".join(rounds[-3:]), detail="gpt-6-luna · Mac", parent="juno"))
+                          output=codex_rounds_out, detail="gpt-6-luna · Mac", parent="juno"))
     # Crew / build
     v44 = "render-v4.4-minicpm5.jsonl" in mac["renders"] or "render-v4.4-minicpm5.jsonl" in mf
     members.append(member("crew", "Build crew", "crew", "Dataset builds & Codex round runner",
@@ -252,7 +262,10 @@ def build_state():
         "stopped": bool(stopped_at),
         "stopped_at": stopped_at,
         "dataset": {"current_file": current["file"], "current_rows": current["rows"], "chain": chain},
-        "totals": {"flags_unique": merged["lines"] or 0, "flags_by_class": by_class},
+        "totals": {"flags_unique": merged["lines"] or 0, "flags_by_class": by_class,
+                   "codex_rounds": len(_rnums), "codex_rounds_done": len(_rnums),
+                   "codex_latest_round": max(_rnums) if _rnums else 0,
+                   "codex_verdicts": len(_rfiles)},
         "members": members,
         "events": ev[:14],
     }

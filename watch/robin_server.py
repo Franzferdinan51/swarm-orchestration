@@ -27,7 +27,7 @@ class H(BaseHTTPRequestHandler):
             self.send_response(404); self.end_headers()
     def do_POST(self):
         u = urlparse(self.path)
-        if u.path == "/api/stop":
+        if u.path in ("/api/stop", "/api/swarm/stop"):
             dry = parse_qs(u.query).get("dry", ["0"])[0] == "1"
             args = ["bash", os.path.join(HERE, "stop_swarm.sh")] + (["--dry"] if dry else [])
             try:
