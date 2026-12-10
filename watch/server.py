@@ -100,7 +100,7 @@ def get_mac():
     # Stale-while-revalidate: requests NEVER wait on ssh. The old version held
     # LOCK across the snapshot; one wedged ssh froze the whole feed (2026-12-10).
     with LOCK:
-        stale = CACHE["mac"] is None or time.time() - CACHE["mac_ts"] > 20
+        stale = CACHE["mac"] is None or time.time() - CACHE["mac_ts"] > 12
         if stale and not CACHE["refreshing"]:
             CACHE["refreshing"] = True
             threading.Thread(target=_refresh_mac, daemon=True).start()
@@ -204,6 +204,40 @@ def build_state():
     members.append(member("muse", "Muse CLI", "muse", "Independent adjudication harness",
                           "Ember 1.1 lanes — adjudication and semantic screens", fam_status({"muse-m1", "muse-m2", "lane-m3", "lane-m4", "lane-g"}),
                           detail="muse-ember-1.1", parent="juno"))
+
+    # LIVE DISCOVERY (Duckets, 2026-12-10): any lane output file in the workspace
+    # that isn't already a curated member becomes a member automatically — new
+    # subagents appear on the watch on their own, no roster edits.
+    _known_files = {"classd-lane-a.jsonl", "classd-lane-b.jsonl", "classd-lane-c.jsonl",
+                    "screen-lane-d.jsonl", "screen-lane-e.jsonl", "screen-lane-f.jsonl",
+                    "screen-lane-g.jsonl", "backfill-pool.jsonl", "EXPANSION-RESEARCH.md",
+                    "render-v4.7-minicpm5.jsonl", "adj-lane-m3a.jsonl", "adj-lane-m4.jsonl",
+                    "screen-lane-s1.jsonl", "screen-lane-s2.jsonl", "screen-lane-s3.jsonl",
+                    "screen-lane-qwen.jsonl", "screen-lane-qwen3.jsonl", "screen-lane-qwen4.jsonl",
+                    "adj-lane-m1.jsonl", "adj-lane-m2.jsonl"}
+    try:
+        for _fn in sorted(os.listdir(VM_DIR)):
+            if _fn in _known_files or not (_fn.endswith(".jsonl") or _fn.endswith(".md")):
+                continue
+            if not (_fn.startswith(("screen-lane-", "adj-lane-", "classd-lane-", "screen-", "lane-"))):
+                continue
+            _st = vm_file(_fn)
+            if not _st["exists"]:
+                continue
+            _stem = _fn.rsplit(".", 1)[0]
+            _mid = "auto-" + _stem.replace("_", "-")
+            if any(m["id"] == _mid for m in members):
+                continue
+            _low = _fn.lower()
+            _parent = "qwen" if "qwen" in _low else ("muse" if ("adj-lane-m" in _low or "muse" in _low) else "juno")
+            _fresh = (now - _st["mtime"]) < 600 if _st["mtime"] else False
+            members.append(member(_mid, "Lane · " + _stem, "lane", "Subagent lane (auto-discovered)",
+                                  "Appeared from live workspace output — " + _fn,
+                                  "working" if _fresh else "done",
+                                  output=f"{_st['lines']} records" if _st["lines"] else "",
+                                  parent=_parent))
+    except Exception:
+        pass
 
     # Dataset chain from Mac renders (skip superseded intermediates)
     chain = []
