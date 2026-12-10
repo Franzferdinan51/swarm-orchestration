@@ -1,0 +1,86 @@
+# Example swarm mission — a mixed-harness pipeline that works for ANY job
+# (research, code review, content passes, data work — not just datasets).
+#
+#   swarm plan   -f examples/mission.example.yaml
+#   swarm deploy -f examples/mission.example.yaml --dry-run
+#   swarm deploy -f examples/mission.example.yaml
+#   swarm status repo-survey
+#   swarm watch  repo-survey
+#
+# Schema:
+#   mission:    mission name (also the default workspace folder name)
+#   workspace:  control-plane dir on this VM (default ~/workspace/swarm-missions/<mission>)
+#   defaults:   { model: <id> } — inherited by lanes without their own model
+#   on_doom_loop: stop_lane | alert   (optional; default stops exact-repeat
+#               loops only, alerts on suspected loops / budget overruns)
+#   lanes[]:
+#     name:       unique lane name
+#     harness:    qwen | codex | Muse | acp | juno
+#     model:      per-lane model id (optional; harness default otherwise)
+#     task:       inline brief text — OR task_file: <path to brief file>
+#     output:     output path relative to the workspace
+#     parallel:   qwen lanes only: concurrent batch processes over inputs_file
+#     inputs_file: lines to split across the parallel qwen processes (optional)
+#     depends_on: [lane, ...] — the lane deploys once its deps' outputs exist
+#     max_runtime_min / max_output_mb: runaway budgets (optional)
+
+mission: repo-survey
+workspace: ~/workspace/swarm-missions/repo-survey
+defaults:
+  model: null
+
+lanes:
+  # 1) Bulk first pass on the free local model. Qwen lanes run grok-local on
+  #    the Mac against LM Studio; `parallel` + `inputs_file` fan the items
+  #    out across concurrent batch processes.
+  - name: bulk-survey
+    harness: qwen
+    model: qwen4-35b-a3b-mlx-ad
+    task: >
+      Survey each item on your list: one JSON line per item with a verdict
+      and a one-sentence evidence quote. No invented facts — quote or skip.
+    inputs_file: lanes/items.txt
+    parallel: 4
+    output: outputs/bulk-survey.jsonl
+
+  # 2) Codex audits the bulk pass. Runs only after bulk-survey's output
+  #    exists (re-run `swarm deploy` to launch the next wave).
+  - name: audit
+    harness: codex
+    model: gpt-6-luna
+    task: >
+      Audit outputs/bulk-survey.jsonl: re-check every flagged item against
+      its source, confirm or refute each verdict, and write the final
+      verdict table as markdown.
+    output: outputs/audit.md
+    depends_on: [bulk-survey]
+
+  # 3) A Muse lane independently re-checks the audit (second pair of eyes,
+  #    different model family — the swarm's verification chain).
+  - name: deep-check
+    harness: Muse
+    model: muse-ember-1.1
+    task: >
+      Independently re-check the audit's confirmed items. Where you disagree
+      with the audit, say so plainly and show the evidence.
+    output: outputs/deep-check.md
+    depends_on: [audit]
+
+  # 4) An ACP lane through mcode-local — same local Qwen, driven over the
+  #    Agent Client Protocol instead of grok-local.
+  - name: acp-summary
+    harness: acp
+    model: qwen4-35b-a3b-mlx-ad
+    task: "Summarize the survey, audit, and deep-check into five bullet points."
+    output: outputs/acp-summary.md
+    depends_on: [deep-check]
+
+  # 5) A Juno lane: not launched by the CLI — written to juno-manifest.json
+  #    for Juno to spawn and verify herself. The final verification step.
+  - name: final-verdict
+    harness: juno
+    task: >
+      Read all prior outputs, personally verify the load-bearing claims,
+      and write the mission's final verdict.
+    output: outputs/final-verdict.md
+    depends_on: [acp-summary]

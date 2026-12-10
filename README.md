@@ -85,6 +85,19 @@ Live visualization of the swarm as a tree over the dataset core.
   file in the workspace becomes a member automatically — named, parented to
   its top-level agent, status from file freshness — within ~20 s of the
   lane starting work (12 s snapshot, 8 s sync push, 5 s page poll).
+
+## `cli/` — the `swarm` deployment CLI
+
+General-purpose: a mission file declares lanes, each lane picks its harness
+(`qwen` via grok-local, `codex`, `Muse` CLI, `acp` into mcode-local, or
+`juno`) and its model. `swarm init / plan / deploy / status / watch / logs /
+stop / restart / resume / models / harnesses`. Session evidence per lane,
+an append-only event log, an anti-rogue anomaly engine (orphans, unexpected
+deaths, stalls, spawn growth, stop violations), doom-loop detection with a
+stop-the-lane default on exact repeats, per-lane stop/restart, and emergency
+stop parity with the watch (`swarm stop --all` also sets the global flag).
+Verified by live fire on 2026-12-10 (real Qwen + Codex lanes, per-lane stop
+of a running lane, tree-kill stop fix). See `cli/README.md`.
 - `emergency_stop.sh` — Juno's stop lever (runs the host-side stop script and
   verifies worker counts fall to zero).
 

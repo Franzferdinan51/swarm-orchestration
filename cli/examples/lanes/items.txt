@@ -1,0 +1,5 @@
+The repository's README and documentation set
+The last 20 commits on the main branch
+The open issues labeled "bug"
+The CI workflow definitions under .github/
+The test suite layout and coverage configuration

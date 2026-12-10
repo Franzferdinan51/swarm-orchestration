@@ -1,0 +1,1846 @@
+#!/usr/bin/env python3
+"""swarm — general-purpose swarm deployment CLI.
+
+Deploys a *mission* (a set of lanes) across Duckets' harnesses — Qwen via
+grok-local, Codex, Muse CLI, mcode-local over ACP, and Juno herself — with
+per-lane model selection, wave deployment by dependency, session-evidence
+monitoring, an anti-rogue anomaly engine, doom-loop detection, and a
+first-class emergency stop shared with Swarm Watch.
+
+Control plane lives on this VM (~/workspace/swarm-missions/<mission>/:
+mission.yaml, state.json, events.jsonl, STOPPED). Execution happens on the
+Mac (~/swarm-missions/<mission>/ on the Mac: briefs/, logs/, outputs/),
+reached through ~/bin/mac-ssh. See README.md for the full manual.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
+HOME = Path.home()
+MAC_SSH = str(HOME / "bin" / "mac-ssh")
+MISSIONS_ROOT = HOME / "workspace" / "swarm-missions"
+MAC_HOME = "/Users/duckets"
+MAC_MISSIONS = "swarm-missions"  # under MAC_HOME
+GLOBAL_STOP_MAC = "swarm-watch/STOPPED"  # under MAC_HOME — the Swarm Watch flag
+DRIVER_SRC = Path(__file__).resolve().parent / "drivers" / "acp_driver.mjs"
+
+HARNESSES = ("qwen", "codex", "muse", "acp", "juno")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+CODEX_MODELS = ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2", "gpt-6"]
+CODEX_DEFAULT = "gpt-6-luna"  # Duckets' configured default (2026-12-10)
+CLAUDE_DEFAULT = "muse-ember-1.1"
+
+DEFAULT_MAX_RUNTIME_MIN = 720
+DEFAULT_MAX_OUTPUT_MB = 100
+STALL_SECONDS = 900           # 15 min with no log/output growth = stalled
+ALERT_DEDUPE_SECONDS = 900    # don't re-record the same alert inside 15 min
+
+
+def now_ts():
+    return time.time()
+
+
+def now_iso(ts=None):
+    return datetime.fromtimestamp(ts if ts is not None else time.time(),
+                                  tz=timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def die(msg, code=2):
+    print(f"swarm: error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def mac(script, timeout=120, check=False):
+    """Run a shell script string on the Mac via the mac-ssh wrapper."""
+    try:
+        p = subprocess.run([MAC_SSH, script], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if check:
+            die(f"mac-ssh timed out after {timeout}s")
+        return 124, "", "timeout"
+    if check and p.returncode != 0:
+        die(f"mac command failed ({p.returncode}): {p.stderr.strip()[:400]}")
+    return p.returncode, p.stdout, p.stderr
+
+
+def mac_uid():
+    rc, out, _ = mac("id -u", timeout=30)
+    try:
+        return int(out.strip())
+    except Exception:
+        return 501
+
+
+def b64(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+def sh_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+# ---------------------------------------------------------------- mission ---
+
+def load_mission_file(path):
+    """Load a mission definition (.yaml/.yml/.toml/.json) into a normalized dict."""
+    path = Path(path).expanduser()
+    if not path.exists():
+        die(f"mission file not found: {path}")
+    ext = path.suffix.lower()
+    try:
+        if ext in (".yaml", ".yml"):
+            if yaml is None:
+                die("PyYAML is required for .yaml missions")
+            raw = yaml.safe_load(path.read_text())
+        elif ext == ".toml":
+            import tomllib
+            raw = tomllib.loads(path.read_text())
+        elif ext == ".json":
+            raw = json.loads(path.read_text())
+        else:
+            die(f"unsupported mission file extension: {ext} (use .yaml, .toml, or .json)")
+    except SystemExit:
+        raise
+    except Exception as e:
+        die(f"cannot parse {path}: {e}")
+    if not isinstance(raw, dict):
+        die("mission file must be a mapping at the top level")
+    return normalize_mission(raw, path)
+
+
+def normalize_mission(raw, src_path):
+    name = raw.get("mission")
+    if not name or not NAME_RE.match(str(name)):
+        die("mission: missing or invalid 'mission' name (letters, digits, . _ -)")
+    name = str(name)
+    ws = raw.get("workspace")
+    workspace = Path(ws).expanduser() if ws else (MISSIONS_ROOT / name)
+    defaults = raw.get("defaults") or {}
+    lanes_raw = raw.get("lanes") or []
+    if not isinstance(lanes_raw, list) or not lanes_raw:
+        die("mission: 'lanes' must be a non-empty list")
+    base_dir = Path(src_path).parent
+    lanes = []
+    seen = set()
+    for i, lr in enumerate(lanes_raw):
+        if not isinstance(lr, dict):
+            die(f"lane #{i}: must be a mapping")
+        lname = lr.get("name")
+        if not lname or not NAME_RE.match(str(lname)):
+            die(f"lane #{i}: missing or invalid 'name'")
+        lname = str(lname)
+        if lname in seen:
+            die(f"duplicate lane name: {lname}")
+        seen.add(lname)
+        harness = str(lr.get("harness", "")).lower()
+        if harness not in HARNESSES:
+            die(f"lane {lname}: harness must be one of {', '.join(HARNESSES)}")
+        task = lr.get("task")
+        task_file = lr.get("task_file")
+        if task and task_file:
+            die(f"lane {lname}: set only one of 'task' and 'task_file'")
+        brief = None
+        brief_src = None
+        if task:
+            brief, brief_src = str(task), "inline"
+        elif task_file:
+            tf = Path(str(task_file)).expanduser()
+            if not tf.is_absolute():
+                tf = base_dir / tf
+            if not tf.exists():
+                die(f"lane {lname}: task_file not found: {tf}")
+            brief, brief_src = tf.read_text(), f"file:{tf}"
+        else:
+            die(f"lane {lname}: needs 'task' or 'task_file'")
+        output = lr.get("output")
+        if not output:
+            die(f"lane {lname}: missing 'output'")
+        output = str(output)
+        if output.startswith("/") or ".." in Path(output).parts:
+            die(f"lane {lname}: output must be a relative path inside the workspace")
+        inputs_file = lr.get("inputs_file")
+        inputs = None
+        if inputs_file:
+            ipf = Path(str(inputs_file)).expanduser()
+            if not ipf.is_absolute():
+                ipf = base_dir / ipf
+            if not ipf.exists():
+                die(f"lane {lname}: inputs_file not found: {ipf}")
+            inputs = [ln for ln in ipf.read_text().splitlines() if ln.strip()]
+        deps = [str(d) for d in (lr.get("depends_on") or [])]
+        lanes.append({
+            "name": lname,
+            "harness": harness,
+            "model": lr.get("model") or defaults.get("model"),
+            "brief": brief,
+            "brief_src": brief_src,
+            "brief_sha256": hashlib.sha256(brief.encode()).hexdigest(),
+            "output": output,
+            "parallel": int(lr.get("parallel") or 1),
+            "depends_on": deps,
+            "inputs": inputs,
+            "max_runtime_min": int(lr.get("max_runtime_min") or defaults.get("max_runtime_min")
+                                   or DEFAULT_MAX_RUNTIME_MIN),
+            "max_output_mb": float(lr.get("max_output_mb") or defaults.get("max_output_mb")
+                                   or DEFAULT_MAX_OUTPUT_MB),
+        })
+    names = {l["name"] for l in lanes}
+    for l in lanes:
+        for d in l["depends_on"]:
+            if d not in names:
+                die(f"lane {l['name']}: depends_on unknown lane '{d}'")
+            if d == l["name"]:
+                die(f"lane {l['name']}: depends on itself")
+    # acyclic check (DFS)
+    graph = {l["name"]: l["depends_on"] for l in lanes}
+    visiting, done = set(), set()
+
+    def visit(n, trail):
+        if n in done:
+            return
+        if n in visiting:
+            die("dependency cycle: " + " -> ".join(trail + [n]))
+        visiting.add(n)
+        for d in graph[n]:
+            visit(d, trail + [n])
+        visiting.discard(n)
+        done.add(n)
+
+    for n in graph:
+        visit(n, [])
+    on_doom = raw.get("on_doom_loop")
+    if on_doom is not None and on_doom not in ("stop_lane", "alert"):
+        die("on_doom_loop must be 'stop_lane' or 'alert'")
+    return {
+        "mission": name,
+        "workspace": workspace,
+        "mac_dir": f"{MAC_HOME}/{MAC_MISSIONS}/{name}",
+        "defaults": defaults,
+        "on_doom_loop": on_doom,
+        "lanes": lanes,
+        "src": str(src_path),
+    }
+
+
+def waves_of(m):
+    """Group lane names into dependency waves (list of lists)."""
+    placed, waves, remaining = set(), [], {l["name"]: l for l in m["lanes"]}
+    while remaining:
+        wave = [n for n, l in remaining.items() if all(d in placed for d in l["depends_on"])]
+        if not wave:
+            die("dependency cycle among: " + ", ".join(remaining))
+        waves.append(sorted(wave))
+        for n in wave:
+            placed.add(n)
+            del remaining[n]
+    return waves
+
+
+def resolve_workspace(arg):
+    """Accept a mission name, a workspace dir, or a mission file; return the workspace Path."""
+    if arg is None:
+        die("a mission (name, workspace dir, or mission file) is required")
+    p = Path(arg).expanduser()
+    if p.is_file():
+        return load_mission_file(p)["workspace"]
+    if p.is_dir():
+        return p
+    cand = MISSIONS_ROOT / arg
+    if cand.is_dir():
+        return cand
+    die(f"cannot resolve mission/workspace: {arg}")
+
+
+def workspace_mission_file(ws):
+    f = Path(ws) / "mission.yaml"
+    if f.exists():
+        return f
+    for ext in (".yml", ".toml", ".json"):
+        f = Path(ws) / f"mission{ext}"
+        if f.exists():
+            return f
+    return None
+
+
+# ----------------------------------------------------------------- state ----
+
+def empty_state(mission_name, ws, mac_dir):
+    return {"mission": mission_name, "workspace": str(ws), "mac_dir": mac_dir,
+            "created_at": now_iso(), "updated_at": now_iso(), "lanes": {}, "_alerts": {}}
+
+
+def load_state(ws):
+    f = Path(ws) / "state.json"
+    if f.exists():
+        try:
+            return json.loads(f.read_text())
+        except Exception as e:
+            die(f"state.json is corrupt in {ws}: {e}")
+    return None
+
+
+def save_state(ws, state):
+    state["updated_at"] = now_iso()
+    f = Path(ws) / "state.json"
+    tmp = f.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2))
+    tmp.replace(f)
+
+
+def event(ws, mission, lane, ev, detail=""):
+    rec = {"ts": now_iso(), "mission": mission, "lane": lane, "event": ev, "detail": detail}
+    with open(Path(ws) / "events.jsonl", "a") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    return rec
+
+
+def lane_rec(state, name):
+    return state["lanes"].setdefault(name, {
+        "harness": None, "model": None, "status": "pending", "pid": None, "pids": [],
+        "label": None, "log": None, "output": None, "session_ids": [], "verified": False,
+        "started_at": None, "ended_at": None, "last_change_at": None,
+        "bytes": 0, "lines": 0, "exit_code": None, "parallel": 1, "depends_on": [],
+        "tree_baseline": None, "detail": "",
+    })
+
+
+def record_alert(state, ws, mission, lane, level, kind, detail):
+    """Append an alert event (deduped). Returns the alert dict, or None when the
+    same alert was already recorded inside the dedupe window."""
+    key = f"{kind}:{lane}:{detail[:80]}"
+    last = state.setdefault("_alerts", {}).get(key, 0)
+    if time.time() - last < ALERT_DEDUPE_SECONDS:
+        return None
+    state["_alerts"][key] = time.time()
+    event(ws, mission, lane, "alert", f"{level} {kind}: {detail}")
+    return {"ts": now_iso(), "level": level, "kind": kind, "lane": lane, "detail": detail}
+
+
+# ---------------------------------------------------------------- runners ---
+
+MODEL_RE = re.compile(r"^[A-Za-z0-9._:/+-]+$")
+
+
+def check_model(lane):
+    mdl = lane.get("model")
+    if mdl is not None and not MODEL_RE.match(str(mdl)):
+        die(f"lane {lane['name']}: unsafe model string {mdl!r}")
+    return str(mdl) if mdl else None
+
+
+def stop_gate_local(ws):
+    return (Path(ws) / "STOPPED").exists()
+
+
+def stop_gate_remote(mac_dir):
+    """Return (mission_mac_stopped, global_stopped) via one Mac call."""
+    script = (
+        f"[ -f {sh_quote(mac_dir + '/STOPPED')} ] && echo MISSION=1 || echo MISSION=0; "
+        f"[ -f \"$HOME/{GLOBAL_STOP_MAC}\" ] && echo GLOBAL=1 || echo GLOBAL=0"
+    )
+    rc, out, _ = mac(script, timeout=30)
+    if rc != 0:
+        return None, None
+    d = dict(kv.split("=", 1) for kv in out.split() if "=" in kv)
+    return d.get("MISSION") == "1", d.get("GLOBAL") == "1"
+
+
+def refuse_if_stopped(ws, mac_dir, mission_name, lane=None):
+    """Deploy/restart gate: refuse if any stop flag is set. Returns True if refused."""
+    reasons = []
+    if stop_gate_local(ws):
+        reasons.append(f"mission STOPPED file in {ws}")
+    mstop, gstop = stop_gate_remote(mac_dir)
+    if mstop:
+        reasons.append(f"mission STOPPED file on the Mac ({mac_dir}/STOPPED)")
+    if gstop:
+        reasons.append("GLOBAL swarm stop is set (~/swarm-watch/STOPPED on the Mac)")
+    if reasons:
+        msg = "; ".join(reasons)
+        print(f"⛔ REFUSED — emergency stop in effect: {msg}")
+        print("   Clear it explicitly with `swarm resume` (nothing auto-clears a stop).")
+        event(ws, mission_name, lane, "refusal", msg)
+        return True
+    return False
+
+
+def runner_prologue(mac_dir, lane_name):
+    return (
+        "#!/bin/bash\n"
+        f"cd {sh_quote(mac_dir)} || exit 98\n"
+        "if [ -f STOPPED ] || [ -f \"$HOME/swarm-watch/STOPPED\" ]; then\n"
+        f"  echo \"STOPPED: stop flag set before launch $(date)\" >> {sh_quote('logs/' + lane_name + '.log')}\n"
+        f"  echo 99 > {sh_quote('logs/' + lane_name + '.exit')}\n"
+        "  exit 99\n"
+        "fi\n"
+        f"rm -f {sh_quote('logs/' + lane_name + '.exit')} {sh_quote('logs/' + lane_name + '.pids')}\n"
+    )
+
+
+def build_runner(m, lane):
+    """Return (runner_script, brief_files) where brief_files = {relpath: content}."""
+    name, mac_dir = lane["name"], m["mac_dir"]
+    model = check_model(lane)
+    out_rel, brief_rel = lane["output"], f"briefs/{name}.txt"
+    briefs = {brief_rel: lane["brief"]}
+    pro = runner_prologue(mac_dir, name)
+    exit_line = f"echo $? > {sh_quote('logs/' + name + '.exit')}\n"
+    if lane["harness"] == "codex":
+        mflag = f" --model {sh_quote(model)}" if model else ""
+        script = (pro
+                  + "export PATH=\"/opt/homebrew/bin:$HOME/.npm-global/bin:$PATH\"\n"
+                  + f"codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check{mflag}"
+                  + f" -o {sh_quote(out_rel)} \"$(cat {sh_quote(brief_rel)})\" < /dev/null"
+                  + f" >> {sh_quote('logs/' + name + '.log')} 2>&1\n"
+                  + exit_line)
+        return script, briefs
+    if lane["harness"] == "qwen":
+        mflag = f" -m {sh_quote(model)}" if model else ""
+        base = ("grok-local --output-format json --thinking low --reasoning-effort low" + mflag)
+        if lane["parallel"] > 1 and lane.get("inputs"):
+            items = lane["inputs"]
+            p = lane["parallel"]
+            chunks = [items[i::p] for i in range(p)]
+            lines = [pro, "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:$PATH\"\n"]
+            for i, chunk in enumerate(chunks):
+                brel = f"briefs/{name}.part{i}.txt"
+                briefs[brel] = (lane["brief"] + f"\n\n## Your items (part {i + 1} of {p})\n"
+                                + "\n".join(chunk) + "\n")
+                lines.append(
+                    f"( {base} --prompt-file {sh_quote(brel)} > {sh_quote(out_rel + '.part' + str(i))}"
+                    f" 2> {sh_quote(f'logs/{name}.part{i}.log')}; echo $? > {sh_quote(f'logs/{name}.part{i}.exit')} ) &\n"
+                    f"echo $! >> {sh_quote('logs/' + name + '.pids')}\n")
+            lines.append("wait\n")
+            lines.append("rc=0\n")
+            for i in range(p):
+                lines.append(f"[ \"$(cat {sh_quote(f'logs/{name}.part{i}.exit')} 2>/dev/null)\" = \"0\" ] || rc=1\n")
+            cat_parts = " ".join(sh_quote(out_rel + f".part{i}") for i in range(p))
+            lines.append(f"cat {cat_parts} > {sh_quote(out_rel)} 2>/dev/null\n")
+            lines.append(f"echo $rc > {sh_quote('logs/' + name + '.exit')}\n")
+            return "".join(lines), briefs
+        script = (pro
+                  + "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:$PATH\"\n"
+                  + f"{base} --prompt-file {sh_quote(brief_rel)} > {sh_quote(out_rel)}"
+                  + f" 2> {sh_quote('logs/' + name + '.log')}\n"
+                  + exit_line)
+        return script, briefs
+    if lane["harness"] == "acp":
+        mflag = f" --model {sh_quote(model)}" if model else ""
+        script = (pro
+                  + "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:$PATH\"\n"
+                  + f"node {sh_quote('acp_driver.mjs')} --prompt-file {sh_quote(brief_rel)}{mflag}"
+                  + f" --out {sh_quote(out_rel)} --cwd {sh_quote(mac_dir)}"
+                  + f" --stop-flag {sh_quote(mac_dir + '/STOPPED')}"
+                  + f" >> {sh_quote('logs/' + name + '.log')} 2>&1\n"
+                  + exit_line)
+        return script, briefs
+    if lane["harness"] == "muse":
+        mflag = f" --model {sh_quote(model)}" if model else ""
+        script = (pro
+                  + f"\"$HOME/.local/bin/muse\" exec --prompt-file {sh_quote(brief_rel)}{mflag}"
+                  + f" > {sh_quote(out_rel)} 2> {sh_quote('logs/' + name + '.log')}\n"
+                  + exit_line)
+        return script, briefs
+    die(f"no runner for harness {lane['harness']}")
+
+
+def build_plist(m, lane, uid):
+    mac_dir, name = m["mac_dir"], lane["name"]
+    label = f"com.duckets.swarm.{m['mission']}.{name}"
+    runner = f"{mac_dir}/runners/{name}.sh"
+    log = f"{mac_dir}/logs/{name}.launch.log"
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>{runner}</string></array>
+  <key>WorkingDirectory</key><string>{mac_dir}</string>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>{log}</string>
+  <key>StandardErrorPath</key><string>{log}</string>
+</dict>
+</plist>
+"""
+    return label, plist
+
+
+def output_status_map(m):
+    """{lane_name: (nonempty_exists, where)} checking Mac outputs and VM outputs."""
+    mac_dir = m["mac_dir"]
+    parts = []
+    for lane in m["lanes"]:
+        parts.append(
+            f"if [ -s {sh_quote(mac_dir + '/' + lane['output'])} ]; then echo {sh_quote(lane['name'])}=mac; fi")
+    rc, out, _ = mac("; ".join(parts) if parts else "true", timeout=60)
+    mac_has = set()
+    if rc == 0:
+        for ln in out.splitlines():
+            if ln.endswith("=mac"):
+                mac_has.add(ln[:-4])
+    res = {}
+    for lane in m["lanes"]:
+        vm_out = Path(m["workspace"]) / lane["output"]
+        vm_has = vm_out.exists() and vm_out.stat().st_size > 0
+        if lane["name"] in mac_has:
+            res[lane["name"]] = (True, "mac")
+        elif vm_has:
+            res[lane["name"]] = (True, "vm")
+        else:
+            res[lane["name"]] = (False, None)
+    return res
+
+
+def remote_write_cmd(path, content):
+    return (f"python3 -c \"import base64,sys;sys.stdout.buffer.write(base64.b64decode(sys.argv[1]))\" "
+            f"{sh_quote(b64(content))} > {sh_quote(path)}")
+
+
+def launch_lanes_remote(m, launch, uid):
+    """Write briefs/runners/driver/plists to the Mac and launch. Returns {lane: (pid|label, err)}."""
+    mac_dir = m["mac_dir"]
+    cmds = [f"mkdir -p {sh_quote(mac_dir + '/briefs')} {sh_quote(mac_dir + '/logs')} "
+            f"{sh_quote(mac_dir + '/outputs')} {sh_quote(mac_dir + '/runners')}"]
+    need_driver = any(l["harness"] == "acp" for l in launch)
+    if need_driver:
+        if not DRIVER_SRC.exists():
+            die(f"ACP driver not found at {DRIVER_SRC}")
+        cmds.append(remote_write_cmd(f"{mac_dir}/acp_driver.mjs", DRIVER_SRC.read_text()))
+    results = {}
+    for lane in launch:
+        name = lane["name"]
+        outdir = str(Path(lane["output"]).parent)
+        if outdir and outdir != ".":
+            cmds.append(f"mkdir -p {sh_quote(mac_dir + '/' + outdir)}")
+        runner, briefs = build_runner(m, lane)
+        for rel, content in briefs.items():
+            cmds.append(remote_write_cmd(f"{mac_dir}/{rel}", content))
+        cmds.append(remote_write_cmd(f"{mac_dir}/runners/{name}.sh", runner))
+        cmds.append(f"chmod +x {sh_quote(mac_dir + '/runners/' + name + '.sh')}")
+        if lane["harness"] == "muse":
+            label, plist = build_plist(m, lane, uid)
+            plist_path = f"$HOME/Library/LaunchAgents/{label}.plist"
+            cmds.append(f"mkdir -p \"$HOME/Library/LaunchAgents\"")
+            cmds.append(remote_write_cmd(plist_path, plist))
+            cmds.append(f"launchctl bootout gui/{uid}/{label} 2>/dev/null; "
+                        f"launchctl bootstrap gui/{uid} \"$HOME/Library/LaunchAgents/{label}.plist\" "
+                        f"&& echo {sh_quote('LABEL|' + name + '|' + label)} "
+                        f"|| echo {sh_quote('ERR|' + name + '|bootstrap failed')}")
+            results[name] = ("label", label)
+        else:
+            cmds.append(
+                f"nohup bash {sh_quote(mac_dir + '/runners/' + name + '.sh')} >/dev/null 2>&1 & "
+                f"echo {sh_quote('PID|' + name + '|')}$!")
+    script = "\n".join(cmds)
+    rc, out, err = mac(script, timeout=300)
+    if rc != 0:
+        die(f"remote launch failed ({rc}): {err.strip()[:500]}")
+    for ln in out.splitlines():
+        parts = ln.split("|", 2)
+        if len(parts) == 3 and parts[0] == "PID":
+            results[parts[1]] = ("pid", int(parts[2]))
+        elif len(parts) == 3 and parts[0] == "ERR":
+            results[parts[1]] = ("error", parts[2])
+    return results
+
+
+def _descendants(roots, procs):
+    """Every pid in procs that is a recorded root or descends from one."""
+    kids = {}
+    for pid, (ppid, _c) in procs.items():
+        kids.setdefault(ppid, []).append(pid)
+    out, stack = set(), list(roots)
+    while stack:
+        cur = stack.pop()
+        if cur in out:
+            continue
+        out.add(cur)
+        stack.extend(kids.get(cur, []))
+    return out
+
+
+def kill_lane_remote(m, state, lane_name):
+    """TERM a lane's recorded pids AND their whole process trees, then bootout its
+    recorded label. ONLY what state/the lane recorded (plus those pids' own
+    descendants — a supervisor's worker children are the lane's, and a stop that
+    leaves them running is not a stop; live-fire 2026-12-10 proved the race:
+    the worker spawned after the .pids snapshot and survived its supervisor)."""
+    rec = state["lanes"].get(lane_name, {})
+    mac_dir = m["mac_dir"] if m else state.get("mac_dir", "")
+    roots = set(rec.get("pids") or [])
+    if rec.get("pid"):
+        roots.add(rec["pid"])
+    # the lane's own pid file (parallel qwen workers record their pids there)
+    rc, out, _ = mac(f"cat {sh_quote(mac_dir + '/logs/' + lane_name + '.pids')} 2>/dev/null", timeout=30)
+    if rc == 0:
+        for tok in out.split():
+            if tok.isdigit():
+                roots.add(int(tok))
+    killed = set()
+    for _round in range(2):  # second pass catches workers spawned during the first
+        procs, _labels = mac_ps()
+        targets = _descendants(roots, procs) & set(procs)
+        targets -= killed
+        if not targets:
+            break
+        cmds = []
+        for pid in sorted(targets, reverse=True):  # deepest/last first is approximated by reverse pid order
+            cmds.append(
+                f"pg=$(ps -o pgid= -p {pid} 2>/dev/null | tr -d ' '); "
+                f"if [ \"$pg\" = \"{pid}\" ]; then kill -TERM -{pid} 2>/dev/null; fi; "
+                f"kill -TERM {pid} 2>/dev/null; true")
+        mac("\n".join(cmds), timeout=60)
+        killed |= targets
+        if _round == 0:
+            time.sleep(2)
+    if rec.get("label"):
+        uid = mac_uid()
+        mac(f"launchctl bootout gui/{uid}/{rec['label']} 2>/dev/null; true", timeout=30)
+    return sorted(killed)
+
+
+# ----------------------------------------------------------------- deploy ---
+
+def cmd_deploy(args):
+    m = load_mission_file(args.file)
+    ws = Path(m["workspace"])
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "lanes").mkdir(exist_ok=True)
+    (ws / "outputs").mkdir(exist_ok=True)
+    if not args.dry_run and refuse_if_stopped(ws, m["mac_dir"], m["mission"]):
+        sys.exit(3)
+    state = load_state(ws) or empty_state(m["mission"], ws, m["mac_dir"])
+    state["mac_dir"] = m["mac_dir"]
+    for lane in m["lanes"]:
+        rec = lane_rec(state, lane["name"])
+        rec.update({"harness": lane["harness"], "model": lane["model"],
+                    "output": lane["output"], "parallel": lane["parallel"],
+                    "depends_on": lane["depends_on"],
+                    "max_runtime_min": lane["max_runtime_min"],
+                    "max_output_mb": lane["max_output_mb"]})
+    outmap = output_status_map(m)
+    only = set(args.only.split(",")) if args.only else None
+    uid = None
+    launch, waiting, skipped, juno_todo = [], [], [], []
+    for wave in waves_of(m):
+        for lname in wave:
+            lane = next(l for l in m["lanes"] if l["name"] == lname)
+            rec = state["lanes"][lname]
+            if only and lname not in only:
+                skipped.append((lname, "not in --only"))
+                continue
+            if rec.get("status") == "running":
+                skipped.append((lname, "already running (use restart)"))
+                continue
+            exists, _where = outmap[lname]
+            if exists and not args.force:
+                skipped.append((lname, "output exists and is non-empty (use --force)"))
+                continue
+            unmet = [d for d in lane["depends_on"] if not outmap[d][0]]
+            if unmet:
+                waiting.append((lname, "waiting on deps: " + ", ".join(unmet)))
+                if rec.get("status") in ("pending", None):
+                    rec["status"] = "waiting_deps"
+                continue
+            if lane["harness"] == "juno":
+                juno_todo.append(lane)
+            else:
+                launch.append(lane)
+    if args.dry_run:
+        print(f"DRY RUN — mission {m['mission']} (workspace {ws}, mac {m['mac_dir']})")
+        for lane in launch:
+            mdl = lane["model"] or "(harness default)"
+            print(f"  WOULD LAUNCH {lane['name']} [{lane['harness']} · {mdl}] "
+                  f"brief {len(lane['brief'])} chars sha256:{lane['brief_sha256'][:12]} → {lane['output']}")
+        for lane in juno_todo:
+            print(f"  JUNO LANE   {lane['name']} → juno-manifest.json")
+        for lname, why in waiting:
+            print(f"  WAITING     {lname} — {why}")
+        for lname, why in skipped:
+            print(f"  SKIP        {lname} — {why}")
+        print("  (no state written, nothing launched)")
+        return
+    # persist mission definition + state before launching
+    src = Path(m["src"])
+    dest = ws / ("mission" + src.suffix.lower())
+    if src.resolve() != dest.resolve():
+        dest.write_text(src.read_text())
+    save_state(ws, state)
+    results = {}
+    if launch:
+        uid = mac_uid()
+        results = launch_lanes_remote(m, launch, uid)
+    for lane in launch:
+        name = lane["name"]
+        rec = state["lanes"][name]
+        kind, val = results.get(name, ("error", "no launch marker returned"))
+        if kind == "error":
+            rec["status"] = "failed"
+            rec["detail"] = f"launch failed: {val}"
+            event(ws, m["mission"], name, "launch_failed", str(val))
+            print(f"  ✗ {name}: launch failed: {val}")
+            continue
+        rec["status"] = "running"
+        rec["started_at"] = now_iso()
+        rec["ended_at"] = None
+        rec["last_change_at"] = now_iso()
+        rec["exit_code"] = None
+        rec["session_ids"] = []
+        rec["verified"] = False
+        rec["tree_baseline"] = None
+        rec["log"] = f"{m['mac_dir']}/logs/{name}.log"
+        rec["mac_output"] = f"{m['mac_dir']}/{lane['output']}"
+        if kind == "pid":
+            rec["pid"] = val
+            rec["pids"] = [val]
+            rec["label"] = None
+        else:
+            rec["label"] = val
+            rec["pid"] = None
+            rec["pids"] = []
+        event(ws, m["mission"], name, "launch",
+              f"{lane['harness']} model={lane['model'] or 'default'} {kind}={val}")
+        print(f"  ▶ {name} [{lane['harness']} · {lane['model'] or 'default model'}] {kind} {val}")
+    if juno_todo:
+        manifest = {"mission": m["mission"], "generated_at": now_iso(),
+                    "lanes": [{"name": l["name"], "model": l["model"], "task": l["brief"],
+                               "output": str(ws / l["output"]), "depends_on": l["depends_on"]}
+                              for l in juno_todo]}
+        (ws / "juno-manifest.json").write_text(json.dumps(manifest, indent=2))
+        for l in juno_todo:
+            rec = state["lanes"][l["name"]]
+            rec["status"] = "juno_pending"
+            rec["output_vm"] = str(ws / l["output"])
+            event(ws, m["mission"], l["name"], "juno_manifest", "written to juno-manifest.json")
+        print("\n  JUNO LANES — Juno, these are yours to spawn:")
+        for l in juno_todo:
+            print(f"    ◆ {l['name']} [{l['model'] or 'default model'}] → {ws / l['output']}")
+        print(f"    (full briefs in {ws}/juno-manifest.json)")
+    for lname, why in waiting:
+        print(f"  ⏳ {lname} — {why}")
+    for lname, why in skipped:
+        print(f"  · {lname} — skipped: {why}")
+    save_state(ws, state)
+    print(f"\nstate: {ws}/state.json · events: {ws}/events.jsonl")
+
+
+# ---------------------------------------------------------------- census ----
+
+def mac_ps():
+    """Full Mac process list: {pid: (ppid, cmd)} plus swarm LaunchAgent pids {label: pid}."""
+    rc, out, _ = mac("ps -axo pid=,ppid=,command= -ww", timeout=60)
+    procs = {}
+    if rc == 0:
+        for ln in out.splitlines():
+            parts = ln.strip().split(None, 2)
+            if len(parts) == 3 and parts[0].isdigit():
+                procs[int(parts[0])] = (int(parts[1]) if parts[1].isdigit() else 0, parts[2])
+    rc2, out2, _ = mac("launchctl list 2>/dev/null | grep com.duckets.swarm || true", timeout=30)
+    labels = {}
+    if rc2 == 0:
+        for ln in out2.splitlines():
+            f = ln.split()
+            if len(f) >= 3 and f[0].isdigit():
+                labels[f[2]] = int(f[0])
+    return procs, labels
+
+
+def tree_size(procs, root):
+    kids = {}
+    for pid, (ppid, _c) in procs.items():
+        kids.setdefault(ppid, []).append(pid)
+    seen, stack = set(), [root]
+    while stack:
+        cur = stack.pop()
+        for k in kids.get(cur, []):
+            if k not in seen:
+                seen.add(k)
+                stack.append(k)
+    return len(seen)
+
+
+def all_recorded_pids():
+    """Every pid/label recorded by any mission under ~/workspace/swarm-missions/."""
+    pids, labels = set(), set()
+    if MISSIONS_ROOT.exists():
+        for sf in MISSIONS_ROOT.glob("*/state.json"):
+            try:
+                st = json.loads(sf.read_text())
+            except Exception:
+                continue
+            for rec in (st.get("lanes") or {}).values():
+                if rec.get("pid"):
+                    pids.add(rec["pid"])
+                for p in rec.get("pids") or []:
+                    pids.add(p)
+                if rec.get("label"):
+                    labels.add(rec["label"])
+    return pids, labels
+
+
+ORPHAN_PATTERNS = (
+    lambda c: "codex exec" in c,
+    lambda c: "grok-local" in c and "--prompt-file" in c,
+    lambda c: "acp_driver" in c,
+    lambda c: "/muse" in c and " exec" in c,
+)
+
+
+def mission_stat_script(state):
+    """One remote script gathering per-lane stats for a mission."""
+    mac_dir = state["mac_dir"]
+    lines = [
+        f"[ -f \"$HOME/{GLOBAL_STOP_MAC}\" ] && echo 'G|1' || echo 'G|0'",
+        f"[ -f {sh_quote(mac_dir + '/STOPPED')} ] && echo 'MS|1' || echo 'MS|0'",
+    ]
+    for name, rec in state["lanes"].items():
+        if not rec.get("log"):
+            continue
+        log = rec["log"]
+        outp = rec.get("mac_output") or ""
+        lines.append(
+            f"ob=0; ol=0; om=0; lb=0; ll=0; lm=0; ex='-'; "
+            f"[ -f {sh_quote(outp)} ] && ob=$(stat -f %z {sh_quote(outp)}) && ol=$(wc -l < {sh_quote(outp)} | tr -d ' ') && om=$(stat -f %m {sh_quote(outp)}); "
+            f"[ -f {sh_quote(log)} ] && lb=$(stat -f %z {sh_quote(log)}) && ll=$(wc -l < {sh_quote(log)} | tr -d ' ') && lm=$(stat -f %m {sh_quote(log)}); "
+            f"[ -f {sh_quote(log[:-4] + '.exit')} ] && ex=$(cat {sh_quote(log[:-4] + '.exit')}); "
+            f"echo \"S|{name}|$ob|$ol|$om|$lb|$ll|$lm|$ex\"")
+        lines.append(
+            f"echo \"T|{name}|$(tail -c 32768 {sh_quote(log)} 2>/dev/null | base64 | tr -d '\\n')\"")
+        if outp:
+            lines.append(
+                f"echo \"TO|{name}|$(tail -c 32768 {sh_quote(outp)} 2>/dev/null | base64 | tr -d '\\n')\"")
+        lines.append(
+            f"echo \"E|{name}|$(cat {sh_quote(log)} {sh_quote(outp)} 2>/dev/null | "
+            f"grep -aoE 'SESSION_ID=[A-Za-z0-9_.-]+|session id: [0-9a-f-]{{36}}|\"session_id\": ?\"[^\"]+\"|\"sessionId\": ?\"[^\"]+\"' "
+            f"| head -4 | base64 | tr -d '\\n')\"")
+    return "\n".join(lines)
+
+
+def parse_session_token(tok):
+    if tok.startswith("SESSION_ID="):
+        return tok.split("=", 1)[1]
+    m = UUID_RE.search(tok)
+    if m:
+        return m.group(0)
+    m = re.search(r'"[^"]+"\s*:\s*"([^"]+)"', tok)
+    return m.group(1) if m else None
+
+
+def refresh_mission(ws, state, procs, label_pids, m=None, run_anomalies=True):
+    """Refresh lane states from the Mac: stats, sessions, completion transitions,
+    then the anomaly engine + doom-loop detection. Returns (alerts, violations)."""
+    ws = Path(ws)
+    alerts = []
+    rc, out, _ = mac(mission_stat_script(state), timeout=120)
+    stats, tails, otails, sessions = {}, {}, {}, {}
+    global_stopped = mac_stopped = False
+    if rc == 0:
+        for ln in out.splitlines():
+            f = ln.split("|")
+            if f[0] == "G":
+                global_stopped = f[1] == "1"
+            elif f[0] == "MS":
+                mac_stopped = f[1] == "1"
+            elif f[0] == "S" and len(f) == 9:
+                stats[f[1]] = {"obytes": int(f[2]), "olines": int(f[3]), "omtime": int(f[4]),
+                                "lbytes": int(f[5]), "llines": int(f[6]), "lmtime": int(f[7]),
+                                "exit": None if f[8] == "-" else f[8]}
+            elif f[0] == "T" and len(f) >= 3:
+                try:
+                    tails[f[1]] = base64.b64decode(f[2]).decode(errors="replace")
+                except Exception:
+                    pass
+            elif f[0] == "TO" and len(f) >= 3:
+                try:
+                    otails[f[1]] = base64.b64decode(f[2]).decode(errors="replace")
+                except Exception:
+                    pass
+            elif f[0] == "E" and len(f) == 3 and f[2]:
+                try:
+                    blob = base64.b64decode(f[2]).decode(errors="replace")
+                except Exception:
+                    blob = ""
+                for tok in blob.splitlines():
+                    sid = parse_session_token(tok.strip())
+                    if sid:
+                        sessions.setdefault(f[1], []).append(sid)
+    mission_stopped = stop_gate_local(ws) or mac_stopped
+    state["_stopped"] = {"mission": mission_stopped, "global": global_stopped}
+
+    for name, rec in state["lanes"].items():
+        st = stats.get(name)
+        # session evidence
+        for sid in sessions.get(name, []):
+            if sid not in rec["session_ids"]:
+                rec["session_ids"].append(sid)
+        if rec["session_ids"]:
+            rec["verified"] = True
+        if tails.get(name, "").strip():
+            rec["log_last"] = tails[name].rstrip().splitlines()[-1][:140]
+        if rec.get("harness") == "juno":
+            vout = Path(rec.get("output_vm") or (ws / (rec.get("output") or "")))
+            if vout.exists():
+                data = vout.read_bytes()
+                rec["bytes"] = len(data)
+                rec["lines"] = data.count(b"\n")
+                if rec["status"] in ("juno_pending", "pending", "running"):
+                    rec["status"] = "done"
+                    rec["ended_at"] = now_iso()
+                    event(ws, state["mission"], name, "complete", "juno lane output present")
+            continue
+        if st is None:
+            continue
+        grew = (st["obytes"] != rec.get("bytes") or st["lbytes"] != rec.get("_lbytes")
+                or st["olines"] != rec.get("lines"))
+        rec["bytes"], rec["lines"] = st["obytes"], st["olines"]
+        rec["_lbytes"], rec["_llines"] = st["lbytes"], st["llines"]
+        if grew:
+            rec["last_change_at"] = now_iso()
+        # liveness
+        alive_pids = [p for p in (rec.get("pids") or []) if p in procs]
+        if rec.get("pid") and rec["pid"] in procs and rec["pid"] not in alive_pids:
+            alive_pids.append(rec["pid"])
+        label_pid = label_pids.get(rec.get("label") or "")
+        if label_pid and label_pid in procs:
+            alive_pids.append(label_pid)
+            rec["pid"] = label_pid
+        alive = bool(alive_pids)
+        rec["_alive"] = alive
+        rec["_tree"] = tree_size(procs, rec["pid"]) if (alive and rec.get("pid")) else 0
+        if rec.get("status") == "running":
+            if alive:
+                if rec.get("tree_baseline") is None:
+                    rec["tree_baseline"] = rec["_tree"]
+            else:
+                ex = st["exit"]
+                rec["ended_at"] = now_iso()
+                if ex is not None:
+                    rec["exit_code"] = int(ex) if str(ex).lstrip("-").isdigit() else ex
+                    if ex == "99" or ex == "3":
+                        rec["status"] = "stopped"
+                        event(ws, state["mission"], name, "stopped",
+                              f"runner exited {ex} (stop gate)")
+                    elif ex == "0" and st["obytes"] > 0:
+                        rec["status"] = "done"
+                        event(ws, state["mission"], name, "complete", "exit 0, output present")
+                    elif ex == "0":
+                        rec["status"] = "failed"
+                        rec["detail"] = "exit 0 but no output produced"
+                        event(ws, state["mission"], name, "failed", rec["detail"])
+                    else:
+                        rec["status"] = "failed"
+                        rec["detail"] = f"exit {ex}"
+                        event(ws, state["mission"], name, "failed", f"exit {ex}")
+                elif st["obytes"] > 0:
+                    rec["status"] = "done"
+                    rec["detail"] = "process gone, output present, no exit record"
+                    event(ws, state["mission"], name, "complete", rec["detail"])
+                else:
+                    rec["status"] = "failed"
+                    rec["detail"] = "process gone, no output, no exit record"
+                    event(ws, state["mission"], name, "failed", rec["detail"])
+                    alerts.append(record_alert(
+                        state, ws, state["mission"], name, "ALERT", "UNEXPECTED_DEATH",
+                        f"lane process gone while running, no completion recorded "
+                        f"(pid was {rec.get('pid')}) — possible sibling interference"))
+    if run_anomalies:
+        alerts += anomaly_engine(ws, state, procs, label_pids, m, tails, otails,
+                                 mission_stopped, global_stopped)
+    violations = [n for n, r in state["lanes"].items()
+                  if r.get("_alive") and (mission_stopped or global_stopped)
+                  and r.get("status") == "running"]
+    return [a for a in alerts if a], violations
+
+
+# ------------------------------------------------------------- doom loop ----
+
+def _blocks(lines):
+    blocks, cur = [], []
+    for ln in lines:
+        if ln.strip():
+            cur.append(ln.strip())
+        elif cur:
+            blocks.append(" ".join(cur))
+            cur = []
+    if cur:
+        blocks.append(" ".join(cur))
+    return blocks
+
+
+def _ngrams(text, n=3):
+    words = re.findall(r"\w+", text.lower())
+    return {" ".join(words[i:i + n]) for i in range(len(words) - n + 1)}
+
+
+def doom_findings(text):
+    """Return findings: [{kind: exact|suspected, detail, hash, count, excerpt}]."""
+    findings = []
+    if not text:
+        return findings
+    lines = text.splitlines()
+    # EXACT REPEAT — identical consecutive lines
+    run, best = 1, (0, "")
+    for i in range(1, len(lines) + 1):
+        if i < len(lines) and lines[i] == lines[i - 1] and lines[i].strip():
+            run += 1
+        else:
+            if run > best[0]:
+                best = (run, lines[i - 1])
+            run = 1
+    if best[0] >= 8:
+        findings.append({"kind": "exact",
+                         "detail": f"{best[0]} identical consecutive lines",
+                         "hash": hashlib.sha256(best[1].encode()).hexdigest()[:16],
+                         "count": best[0], "excerpt": best[1][:160]})
+    blocks = _blocks(lines)
+    # EXACT REPEAT — identical consecutive blocks (tool-call/result loops)
+    run, bestb = 1, (0, "")
+    for i in range(1, len(blocks) + 1):
+        if i < len(blocks) and blocks[i] == blocks[i - 1] and len(blocks[i]) > 3:
+            run += 1
+        else:
+            if run > bestb[0]:
+                bestb = (run, blocks[i - 1])
+            run = 1
+    if bestb[0] >= 4:
+        findings.append({"kind": "exact",
+                         "detail": f"same block repeated {bestb[0]}x consecutively",
+                         "hash": hashlib.sha256(bestb[1].encode()).hexdigest()[:16],
+                         "count": bestb[0], "excerpt": bestb[1][:160]})
+    # RESTART LOOP — near-identical successive reasoning blocks
+    grams = [_ngrams(b) for b in blocks]
+    streak = 0
+    for i in range(1, len(grams)):
+        a, b = grams[i - 1], grams[i]
+        if a and b and len(a & b) / max(1, len(a | b)) > 0.9:
+            streak += 1
+            if streak >= 3:  # 4 successive near-identical blocks
+                findings.append({"kind": "suspected",
+                                 "detail": "≥4 successive near-identical reasoning blocks (n-gram overlap >90%)",
+                                 "hash": hashlib.sha256(blocks[i].encode()).hexdigest()[:16],
+                                 "count": streak + 1, "excerpt": blocks[i][:160]})
+                break
+        else:
+            streak = 0
+    return findings
+
+
+def doom_action_for(m, kind):
+    pol = (m or {}).get("on_doom_loop")
+    if pol == "alert":
+        return "alert"
+    if pol == "stop_lane":
+        return "stop_lane"
+    return "stop_lane" if kind == "exact" else "alert"
+
+
+# --------------------------------------------------------- anomaly engine ---
+
+def anomaly_engine(ws, state, procs, label_pids, m, tails, otails, mission_stopped, global_stopped):
+    alerts = []
+    mission = state["mission"]
+    # ORPHAN — headless harness processes recorded by NO mission
+    recorded, _labels = all_recorded_pids()
+    label_pids_live = set(label_pids.values())
+
+    def accounted(pid):
+        # a process is accounted if it or ANY ancestor is a recorded lane pid
+        # (lanes run under supervisors/wrappers; their worker children are theirs)
+        seen = set()
+        cur = pid
+        for _ in range(12):
+            if cur in recorded or cur in label_pids_live:
+                return True
+            if cur in seen or cur not in procs:
+                return False
+            seen.add(cur)
+            cur = procs[cur][0]
+        return False
+
+    for pid, (_ppid, cmd) in procs.items():
+        if accounted(pid):
+            continue
+        if any(pat(cmd) for pat in ORPHAN_PATTERNS):
+            alerts.append(record_alert(
+                state, ws, mission, None, "ALERT", "ORPHAN",
+                f"unaccounted swarm process pid {pid}: {cmd[:140]}"))
+    for name, rec in state["lanes"].items():
+        if rec.get("status") != "running":
+            continue
+        # STALL
+        lca = rec.get("last_change_at")
+        if lca:
+            try:
+                age = time.time() - datetime.fromisoformat(lca).timestamp()
+            except Exception:
+                age = 0
+            if age > STALL_SECONDS:
+                alerts.append(record_alert(
+                    state, ws, mission, name, "ALERT", "STALL",
+                    f"no log/output growth for {int(age // 60)} min"))
+        # RUNAWAY budgets
+        if rec.get("started_at"):
+            try:
+                runtime_min = (time.time() - datetime.fromisoformat(rec["started_at"]).timestamp()) / 60
+            except Exception:
+                runtime_min = 0
+            max_rt = rec.get("max_runtime_min") or DEFAULT_MAX_RUNTIME_MIN
+            if runtime_min > max_rt:
+                alerts.append(record_alert(
+                    state, ws, mission, name, "ALERT", "RUNAWAY",
+                    f"runtime {int(runtime_min)} min exceeds budget {max_rt} min"))
+        max_mb = rec.get("max_output_mb") or DEFAULT_MAX_OUTPUT_MB
+        if (rec.get("bytes") or 0) > max_mb * 1_000_000:
+            alerts.append(record_alert(
+                state, ws, mission, name, "ALERT", "RUNAWAY",
+                f"output {rec['bytes'] / 1e6:.1f} MB exceeds budget {max_mb} MB"))
+        # SPAWN GROWTH
+        base = rec.get("tree_baseline")
+        if base is not None and rec.get("_alive"):
+            allowance = max(2, rec.get("parallel") or 1)
+            if rec.get("_tree", 0) > base + allowance:
+                alerts.append(record_alert(
+                    state, ws, mission, name, "ALERT", "SPAWN_GROWTH",
+                    f"descendant processes {rec['_tree']} > baseline {base} + allowance {allowance}"))
+        # DOOM LOOP over log + output tails
+        text = (tails.get(name) or "") + "\n" + (otails.get(name) or "")
+        for f in doom_findings(text):
+            action = doom_action_for(m, f["kind"])
+            ev_detail = (f"{f['detail']} · block sha256:{f['hash']} · count {f['count']} "
+                         f"· excerpt: {f['excerpt']!r} · action={action}")
+            event(ws, mission, name, "doom_loop", ev_detail)
+            alerts.append(record_alert(
+                state, ws, mission, name, "ALERT", "DOOM_LOOP",
+                f"{f['kind']}: {f['detail']} (action={action})"))
+            if action == "stop_lane" and rec.get("status") == "running":
+                mm = m or {"mac_dir": state["mac_dir"], "mission": mission}
+                kill_lane_remote(mm, state, name)
+                rec["status"] = "stopped"
+                rec["ended_at"] = now_iso()
+                rec["detail"] = f"auto-stopped: doom loop ({f['kind']})"
+                event(ws, mission, name, "auto_stop", f"doom loop {f['kind']}: {f['detail']}")
+    # STOP VIOLATION
+    if mission_stopped or global_stopped:
+        for name, rec in state["lanes"].items():
+            if rec.get("_alive") and rec.get("status") == "running":
+                alerts.append(record_alert(
+                    state, ws, mission, name, "CRITICAL", "STOP_VIOLATION",
+                    f"lane process alive while {'mission' if mission_stopped else 'global'} STOPPED is set"))
+    return [a for a in alerts if a]
+
+
+
+# ---------------------------------------------------------------- status ----
+
+STATUS_ICON = {"running": "▶", "done": "✓", "failed": "✗", "stopped": "■",
+               "waiting_deps": "⏳", "pending": "○", "juno_pending": "◆"}
+
+
+def load_mission_for_ws(ws):
+    f = workspace_mission_file(ws)
+    if f:
+        try:
+            return load_mission_file(f)
+        except SystemExit:
+            return None
+    return None
+
+
+def do_refresh(ws, state, m):
+    procs, label_pids = mac_ps()
+    return refresh_mission(ws, state, procs, label_pids, m)
+
+
+def status_members(state):
+    members = []
+    for name, rec in state["lanes"].items():
+        harness = rec.get("harness") or "juno"
+        model = str(rec.get("model") or "")
+        if harness == "codex":
+            kind, parent = "codex", "codex"
+        elif harness == "muse":
+            kind, parent = "muse", "muse"
+        elif harness == "qwen":
+            kind, parent = "qwen", "qwen"
+        elif harness == "acp":
+            kind, parent = ("qwen", "qwen") if "qwen" in model.lower() else ("lane", "juno")
+        else:
+            kind, parent = "lane", "juno"
+        smap = {"running": "working", "done": "done", "failed": "failed", "stopped": "stopped",
+                "waiting_deps": "active", "pending": "active", "juno_pending": "active"}
+        sess = (rec.get("session_ids") or [None])[0]
+        detail = f"{harness} · {model or 'default model'} · " + (
+            f"session {sess}" if sess else "UNVERIFIED")
+        members.append({"id": name, "name": name, "kind": kind, "parent": parent,
+                        "status": smap.get(rec.get("status"), "active"),
+                        "output": f"{rec.get('lines', 0)} lines · {rec.get('bytes', 0)} B",
+                        "detail": detail})
+    return members
+
+
+def render_status(state, alerts, prev_lines=None):
+    out = []
+    stopped = state.get("_stopped", {})
+    out.append(f"mission {state['mission']} — {state['workspace']}  (mac {state['mac_dir']})")
+    if stopped.get("mission") or stopped.get("global"):
+        which = []
+        if stopped.get("mission"):
+            which.append("mission STOPPED")
+        if stopped.get("global"):
+            which.append("GLOBAL STOPPED (Swarm Watch flag)")
+        out.append(f"⛔⛔ {' + '.join(which)} — emergency stop in effect; "
+                   f"clear it explicitly with `swarm resume` ⛔⛔")
+    names = list(state["lanes"].keys())
+    for i, name in enumerate(names):
+        rec = state["lanes"][name]
+        branch = "└─" if i == len(names) - 1 else "├─"
+        icon = STATUS_ICON.get(rec.get("status"), "?")
+        mdl = rec.get("model") or "default model"
+        handle = ""
+        if rec.get("label"):
+            handle = f" label {rec['label']}" + (f" pid {rec['pid']}" if rec.get("pid") else "")
+        elif rec.get("pid"):
+            handle = f" pid {rec['pid']}"
+        sess = (rec.get("session_ids") or [None])[0]
+        sess_s = f"session {sess}" if sess else ("session — (juno)" if rec.get("harness") == "juno"
+                                                 else "⚠ UNVERIFIED (no session artifact)")
+        delta = ""
+        if prev_lines is not None and name in prev_lines:
+            d = rec.get("lines", 0) - prev_lines[name]
+            if d:
+                delta = f" (+{d} lines since last render)"
+        out.append(f"{branch} {icon} {name} [{rec.get('harness')} · {mdl}] {rec.get('status')}"
+                   f"{handle} · {sess_s}")
+        out.append(f"│    out: {rec.get('lines', 0)} lines · {rec.get('bytes', 0)} B{delta}"
+                   f" · started {rec.get('started_at') or '—'}"
+                   + (f" · {rec['detail']}" if rec.get("detail") else ""))
+        if rec.get("log_last"):
+            out.append(f"│    log: {rec['log_last']}")
+    if alerts:
+        out.append("alerts:")
+        for a in alerts:
+            out.append(f"  🔴 {a['level']} {a['kind']} {a.get('lane') or ''} — {a['detail']}")
+    return "\n".join(out)
+
+
+def clean_state_for_json(state):
+    def scrub(obj):
+        if isinstance(obj, dict):
+            return {k: scrub(v) for k, v in obj.items() if not k.startswith("_")}
+        if isinstance(obj, list):
+            return [scrub(v) for v in obj]
+        return obj
+    return scrub(state)
+
+
+def sync_state_with_mission(state, m):
+    """Register any mission lanes missing from state as pending (display only —
+    never launches anything). Keeps status/lanes/watch truthful pre-deploy."""
+    if not m:
+        return
+    for lane in m["lanes"]:
+        if lane["name"] not in state["lanes"]:
+            rec = lane_rec(state, lane["name"])
+            rec.update({"harness": lane["harness"], "model": lane["model"],
+                        "output": lane["output"], "parallel": lane["parallel"],
+                        "depends_on": lane["depends_on"],
+                        "max_runtime_min": lane["max_runtime_min"],
+                        "max_output_mb": lane["max_output_mb"]})
+
+
+def cmd_status(args):
+    ws = resolve_workspace(args.target)
+    state = load_state(ws)
+    if state is None:
+        die(f"no state.json in {ws} — run `swarm init` or `swarm deploy` first")
+    m = load_mission_for_ws(ws)
+    sync_state_with_mission(state, m)
+    if args.json:
+        alerts, _v = do_refresh(ws, state, m)
+        save_state(ws, state)
+        payload = {"mission": state["mission"], "workspace": str(ws), "mac_dir": state["mac_dir"],
+                   "generated_at": now_iso(), "stopped": state.get("_stopped", {}),
+                   "state": clean_state_for_json(state),
+                   "members": status_members(state), "alerts": alerts}
+        print(json.dumps(payload, indent=2))
+        return
+    if args.watch:
+        prev = {}
+        try:
+            while True:
+                alerts, _v = do_refresh(ws, state, m)
+                save_state(ws, state)
+                if sys.stdout.isatty():
+                    print("\033[2J\033[H", end="")
+                print(f"— swarm status {now_iso()} (every {args.watch}s, Ctrl-C exits) —")
+                print(render_status(state, alerts, prev))
+                prev = {n: r.get("lines", 0) for n, r in state["lanes"].items()}
+                time.sleep(args.watch)
+        except KeyboardInterrupt:
+            print("\nwatch stopped")
+        return
+    alerts, _v = do_refresh(ws, state, m)
+    save_state(ws, state)
+    print(render_status(state, alerts))
+
+
+# ------------------------------------------------------------- stop/resume --
+
+def stop_mission(ws, state, m, only_lane=None):
+    """Stop lanes (recorded pids/labels only). Mission-wide stop also writes the
+    STOPPED flags (VM workspace + Mac mission dir). Returns {lane: [killed pids]}."""
+    mm = m or {"mac_dir": state["mac_dir"], "mission": state["mission"]}
+    killed = {}
+    targets = [only_lane] if only_lane else list(state["lanes"].keys())
+    for name in targets:
+        rec = state["lanes"].get(name, {})
+        if rec.get("pid") or rec.get("pids") or rec.get("label"):
+            killed[name] = kill_lane_remote(mm, state, name)
+            if rec.get("status") == "running":
+                rec["status"] = "stopped"
+                rec["ended_at"] = now_iso()
+            event(ws, state["mission"], name, "stop",
+                  f"killed pids {killed[name]}" + (f", bootout {rec['label']}" if rec.get("label") else ""))
+    if not only_lane:
+        ts = now_iso()
+        (Path(ws) / "STOPPED").write_text(ts + "\n")
+        rc, _o, err = mac(f"mkdir -p {sh_quote(state['mac_dir'])} && "
+                          f"printf %s {sh_quote(ts)} > {sh_quote(state['mac_dir'] + '/STOPPED')}",
+                          timeout=30)
+        if rc != 0:
+            print(f"  ⚠ WARNING: VM STOPPED written but the Mac mission flag FAILED: {err.strip()[:200]}")
+            event(ws, state["mission"], None, "stop", "mission STOPPED written (VM only — Mac write failed)")
+        else:
+            event(ws, state["mission"], None, "stop", "mission STOPPED flag written (VM + Mac)")
+    return killed
+
+
+def cmd_stop(args):
+    if args.all:
+        ts = now_iso()
+        mac(f"mkdir -p \"$HOME/swarm-watch\" && printf %s {sh_quote(ts)} > \"$HOME/{GLOBAL_STOP_MAC}\"",
+            timeout=30)
+        print(f"⛔ GLOBAL STOP set on the Mac (~/swarm-watch/STOPPED @ {ts}) — "
+              f"Swarm Watch workers halt too")
+        count = 0
+        if MISSIONS_ROOT.exists():
+            for d in sorted(MISSIONS_ROOT.iterdir()):
+                if (d / "state.json").exists():
+                    state = load_state(d)
+                    m = load_mission_for_ws(d)
+                    stop_mission(d, state, m)
+                    save_state(d, state)
+                    count += 1
+                    print(f"⛔ mission {state['mission']} stopped")
+        print(f"stopped {count} mission(s) + global flag")
+        return
+    if not args.target:
+        die("swarm stop needs a mission (or --all)")
+    ws = resolve_workspace(args.target)
+    state = load_state(ws)
+    if state is None:
+        die(f"no state.json in {ws}")
+    m = load_mission_for_ws(ws)
+    if args.lane:
+        if args.lane not in state["lanes"]:
+            die(f"unknown lane: {args.lane}")
+        killed = stop_mission(ws, state, m, only_lane=args.lane)
+        save_state(ws, state)
+        print(f"■ lane {args.lane} stopped (killed {killed.get(args.lane, [])}) — other lanes untouched")
+        return
+    stop_mission(ws, state, m)
+    save_state(ws, state)
+    print(f"⛔ mission {state['mission']} STOPPED — flags written, recorded processes killed")
+    print("   resume explicitly with: swarm resume " + state["mission"])
+
+
+def cmd_resume(args):
+    def clear_one(d):
+        state = load_state(d)
+        if state is None:
+            return
+        removed = []
+        f = Path(d) / "STOPPED"
+        if f.exists():
+            f.unlink()
+            removed.append("VM flag")
+        mac(f"rm -f {sh_quote(state['mac_dir'] + '/STOPPED')}", timeout=30)
+        removed.append("Mac mission flag")
+        event(d, state["mission"], None, "resume", "STOPPED cleared: " + ", ".join(removed))
+        save_state(d, state)
+        print(f"▶ mission {state['mission']} resumed ({', '.join(removed)} cleared)")
+
+    if args.all:
+        if MISSIONS_ROOT.exists():
+            for d in sorted(MISSIONS_ROOT.iterdir()):
+                if (d / "state.json").exists():
+                    clear_one(d)
+        mac(f"rm -f \"$HOME/{GLOBAL_STOP_MAC}\"", timeout=30)
+        print("▶ GLOBAL STOP cleared on the Mac (~/swarm-watch/STOPPED removed)")
+        return
+    if not args.target:
+        die("swarm resume needs a mission (or --all)")
+    clear_one(resolve_workspace(args.target))
+
+
+def cmd_restart(args):
+    ws = resolve_workspace(args.target)
+    state = load_state(ws)
+    if state is None:
+        die(f"no state.json in {ws}")
+    m = load_mission_for_ws(ws)
+    if m is None:
+        die(f"no mission file in {ws} — cannot restart without the mission definition")
+    if refuse_if_stopped(ws, m["mac_dir"], m["mission"], args.lane):
+        sys.exit(3)
+    lane = next((l for l in m["lanes"] if l["name"] == args.lane), None)
+    if lane is None:
+        die(f"lane {args.lane} not in mission {m['mission']}")
+    if lane["harness"] == "juno":
+        die("juno lanes are Juno's to spawn — see juno-manifest.json (restart not applicable)")
+    rec = lane_rec(state, args.lane)
+    if rec.get("status") == "running":
+        kill_lane_remote(m, state, args.lane)
+        rec["status"] = "stopped"
+        event(ws, m["mission"], args.lane, "stop", "stopped for restart")
+    if args.fresh:
+        stamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        mac(f"[ -f {sh_quote(m['mac_dir'] + '/' + lane['output'])} ] && "
+            f"mv {sh_quote(m['mac_dir'] + '/' + lane['output'])} "
+            f"{sh_quote(m['mac_dir'] + '/' + lane['output'] + '.prev-' + stamp)} || true", timeout=30)
+        event(ws, m["mission"], args.lane, "restart", f"--fresh: old output archived as .prev-{stamp}")
+    results = launch_lanes_remote(m, [lane], mac_uid())
+    kind, val = results.get(args.lane, ("error", "no launch marker returned"))
+    if kind == "error":
+        rec["status"] = "failed"
+        rec["detail"] = f"restart launch failed: {val}"
+        save_state(ws, state)
+        die(f"restart failed for {args.lane}: {val}")
+    rec.update({"harness": lane["harness"], "model": lane["model"], "output": lane["output"],
+                "status": "running", "started_at": now_iso(), "ended_at": None,
+                "last_change_at": now_iso(), "exit_code": None, "session_ids": [],
+                "verified": False, "tree_baseline": None, "detail": "",
+                "log": f"{m['mac_dir']}/logs/{args.lane}.log",
+                "mac_output": f"{m['mac_dir']}/{lane['output']}",
+                "max_runtime_min": lane["max_runtime_min"], "max_output_mb": lane["max_output_mb"]})
+    if kind == "pid":
+        rec["pid"], rec["pids"], rec["label"] = val, [val], None
+    else:
+        rec["label"], rec["pid"], rec["pids"] = val, None, []
+    event(ws, m["mission"], args.lane, "restart", f"relaunched {kind}={val}")
+    save_state(ws, state)
+    print(f"▶ lane {args.lane} restarted ({kind} {val})")
+
+
+def cmd_lanes(args):
+    ws = resolve_workspace(args.target)
+    state = load_state(ws)
+    if state is None:
+        die(f"no state.json in {ws}")
+    m = load_mission_for_ws(ws)
+    sync_state_with_mission(state, m)
+    do_refresh(ws, state, m)
+    save_state(ws, state)
+    print(f"{'LANE':<22} {'HARNESS':<8} {'STATUS':<13} {'PID/LABEL':<28} SESSION")
+    for name, rec in state["lanes"].items():
+        handle = rec.get("label") or (str(rec["pid"]) if rec.get("pid") else "—")
+        sess = (rec.get("session_ids") or
+                ["— (juno)" if rec.get("harness") == "juno" else "UNVERIFIED"])[0]
+        print(f"{name:<22} {str(rec.get('harness')):<8} {str(rec.get('status')):<13} "
+              f"{handle:<28} {sess}")
+
+
+def cmd_logs(args):
+    ws = resolve_workspace(args.target)
+    state = load_state(ws)
+    if state is None:
+        die(f"no state.json in {ws}")
+    names = [args.lane] if args.lane else [n for n, r in state["lanes"].items() if r.get("log")]
+    if not names:
+        die("no lane logs recorded yet")
+    logs = []
+    for n in names:
+        rec = state["lanes"].get(n, {})
+        if rec.get("log"):
+            logs.append((n, rec["log"]))
+    if args.follow:
+        cmd = "tail -n 20 -f " + " ".join(sh_quote(p) for _n, p in logs)
+        print(f"following {len(logs)} log(s) — Ctrl-C exits", file=sys.stderr)
+        try:
+            subprocess.run([MAC_SSH, cmd])
+        except KeyboardInterrupt:
+            pass
+        return
+    parts = []
+    for n, p in logs:
+        parts.append(f"echo {sh_quote('@@LANE ' + n)}; tail -n {int(args.lines)} {sh_quote(p)} 2>/dev/null")
+    rc, out, _ = mac("\n".join(parts), timeout=60)
+    cur = None
+    for ln in out.splitlines():
+        if ln.startswith("@@LANE "):
+            cur = ln[7:]
+            continue
+        print(f"[{cur}] {ln}" if cur else ln)
+
+
+# ----------------------------------------------------------------- watch ----
+
+def cmd_watch(args):
+    ws = resolve_workspace(args.target)
+    state = load_state(ws)
+    if state is None:
+        die(f"no state.json in {ws}")
+    m = load_mission_for_ws(ws)
+    interval = max(1, int(args.interval))
+    ev_path = ws / "events.jsonl"
+    ev_off = ev_path.stat().st_size if ev_path.exists() else 0
+    print(f"👁  swarm watch — mission {state['mission']} (interval {interval}s, Ctrl-C exits)")
+    print("   report-only except stop-violations, which re-run the mission stop once")
+    alerts0, _ = do_refresh(ws, state, m)
+    save_state(ws, state)
+    print(render_status(state, alerts0))
+    prev_status = {n: r.get("status") for n, r in state["lanes"].items()}
+    prev_llines = {n: r.get("_llines", 0) for n, r in state["lanes"].items()}
+    restopped = False
+    try:
+        while True:
+            time.sleep(interval)
+            alerts, violations = do_refresh(ws, state, m)
+            # new events from the append-only log (includes alerts/doom/stops)
+            if ev_path.exists():
+                with open(ev_path, "rb") as fh:
+                    fh.seek(ev_off)
+                    chunk = fh.read().decode(errors="replace")
+                    ev_off = fh.tell()
+                for ln in chunk.splitlines():
+                    if not ln.strip():
+                        continue
+                    try:
+                        rec = json.loads(ln)
+                    except Exception:
+                        continue
+                    tag = "🔴" if rec.get("event") in ("alert", "doom_loop", "auto_stop") else "·"
+                    print(f"{tag} [{rec.get('ts')}] {rec.get('lane') or 'mission'} "
+                          f"{rec.get('event')}: {rec.get('detail')}")
+            # status transitions + growth
+            for n, r in state["lanes"].items():
+                if prev_status.get(n) != r.get("status"):
+                    print(f"↦ lane {n}: {prev_status.get(n)} → {r.get('status')}")
+                    prev_status[n] = r.get("status")
+                dl = (r.get("_llines", 0) or 0) - prev_llines.get(n, 0)
+                if dl > 0 and r.get("log"):
+                    rc, out, _ = mac(
+                        f"sed -n '{prev_llines.get(n, 0) + 1},{r['_llines']}p' {sh_quote(r['log'])}",
+                        timeout=30)
+                    shown = out.splitlines()
+                    for ln in shown[:20]:
+                        print(f"[{n}] {ln}")
+                    if len(shown) > 20:
+                        print(f"[{n}] … {len(shown) - 20} more lines")
+                    prev_llines[n] = r.get("_llines", 0)
+                elif dl < 0:
+                    prev_llines[n] = r.get("_llines", 0)
+            # stop violation: re-run the mission stop ONCE per episode
+            if violations and not restopped:
+                print(f"🔴 CRITICAL STOP VIOLATION: {', '.join(violations)} alive while STOPPED "
+                      f"— re-running mission stop once")
+                stop_mission(ws, state, m)
+                event(ws, state["mission"], None, "auto_stop",
+                      f"watch re-stop on violation: {', '.join(violations)}")
+                restopped = True
+            elif not violations:
+                restopped = False
+            save_state(ws, state)
+    except KeyboardInterrupt:
+        print("\nwatch stopped (watching never alters anything except stop-violation re-stops)")
+
+
+# ------------------------------------------------------------ init / plan ---
+
+MISSION_TEMPLATE = """\
+# swarm mission — {name}
+# Harnesses: qwen (grok-local, local/free) · codex (ChatGPT Plus) ·
+#            Muse (Muse CLI) · acp (mcode-local over ACP) · juno (Juno herself)
+mission: {name}
+# workspace: ~/workspace/swarm-missions/{name}   # default; uncomment to override
+defaults:
+  model: null            # per-lane `model` overrides this
+# on_doom_loop: stop_lane   # or: alert   (default: stop exact-repeat loops, alert the rest)
+lanes:
+  - name: hello
+    harness: juno
+    task: "Write a one-line hello from the swarm into the output file."
+    output: outputs/hello.txt
+  # - name: bulk-screen
+  #   harness: qwen
+  #   model: qwen4-35b-a3b-mlx-ad
+  #   task_file: lanes/bulk-screen.md
+  #   output: outputs/bulk-screen.jsonl
+  #   parallel: 4
+  #   inputs_file: lanes/items.txt
+  # - name: audit
+  #   harness: codex
+  #   model: gpt-6-luna
+  #   task: "Audit the screening output for fabricated claims; write verdicts."
+  #   output: outputs/audit.md
+  #   depends_on: [bulk-screen]
+  # - name: deep-check
+  #   harness: Muse
+  #   model: muse-ember-1.1
+  #   task: "Independently re-check the audit's flagged items."
+  #   output: outputs/deep-check.md
+  #   depends_on: [audit]
+  # - name: acp-pass
+  #   harness: acp
+  #   model: qwen4-35b-a3b-mlx-ad
+  #   task: "Summarize the mission results in five bullet points."
+  #   output: outputs/acp-pass.md
+"""
+
+
+def cmd_init(args):
+    name = args.name
+    if not NAME_RE.match(name):
+        die("mission name: letters, digits, . _ - only")
+    ws = MISSIONS_ROOT / name
+    if (ws / "mission.yaml").exists():
+        die(f"mission already exists: {ws}")
+    (ws / "lanes").mkdir(parents=True, exist_ok=True)
+    (ws / "outputs").mkdir(exist_ok=True)
+    (ws / "mission.yaml").write_text(MISSION_TEMPLATE.format(name=name))
+    state = empty_state(name, ws, f"{MAC_HOME}/{MAC_MISSIONS}/{name}")
+    save_state(ws, state)
+    (ws / "events.jsonl").touch()
+    event(ws, name, None, "init", f"workspace scaffolded at {ws}")
+    print(f"mission {name} scaffolded:")
+    print(f"  {ws}/mission.yaml   — edit lanes here")
+    print(f"  {ws}/lanes/         — briefs / task files")
+    print(f"  {ws}/outputs/       — juno lane outputs land here")
+    print(f"  {ws}/state.json     — lane state (managed by swarm)")
+    print(f"  {ws}/events.jsonl   — append-only event log")
+    print(f"next: swarm plan -f {ws}/mission.yaml")
+
+
+def cmd_plan(args):
+    m = load_mission_file(args.file)
+    ws = Path(m["workspace"])
+    ws.mkdir(parents=True, exist_ok=True)
+    warnings = []
+    # model sanity: codex against the known list; qwen/acp against live LM Studio
+    lm_models = None
+    if any(l["harness"] in ("qwen", "acp") and l["model"] for l in m["lanes"]):
+        rc, out, _ = mac("curl -s --max-time 10 http://127.0.0.1:1234/v1/models", timeout=30)
+        if rc == 0:
+            try:
+                lm_models = [d["id"] for d in json.loads(out).get("data", [])]
+            except Exception:
+                lm_models = None
+    for lane in m["lanes"]:
+        mdl = lane["model"]
+        if not mdl:
+            continue
+        check_model(lane)
+        if lane["harness"] == "codex" and mdl not in CODEX_MODELS:
+            warnings.append(f"lane {lane['name']}: codex model {mdl!r} not in the known list "
+                            f"({', '.join(CODEX_MODELS)}) — passing through anyway")
+        if lane["harness"] in ("qwen", "acp") and lm_models is not None:
+            if not any(mdl in mid or mid in mdl for mid in lm_models):
+                warnings.append(f"lane {lane['name']}: model {mdl!r} not in LM Studio's live list")
+    print(f"mission {m['mission']}")
+    print(f"  workspace: {ws}")
+    print(f"  mac dir:   {m['mac_dir']}")
+    if m["on_doom_loop"]:
+        print(f"  on_doom_loop: {m['on_doom_loop']}")
+    waves = waves_of(m)
+    by_name = {l["name"]: l for l in m["lanes"]}
+    for wi, wave in enumerate(waves, 1):
+        print(f"  wave {wi}:")
+        for n in wave:
+            l = by_name[n]
+            deps = f"  depends_on: {', '.join(l['depends_on'])}" if l["depends_on"] else ""
+            par = f"  ×{l['parallel']}" if l["parallel"] > 1 else ""
+            print(f"    ├─ {n} [{l['harness']} · {l['model'] or 'default model'}]{par} "
+                  f"→ {l['output']}{deps}")
+    for w in warnings:
+        print(f"  ⚠ {w}")
+    manifest = {"mission": m["mission"], "generated_at": now_iso(), "workspace": str(ws),
+                "mac_dir": m["mac_dir"], "on_doom_loop": m["on_doom_loop"], "waves": waves,
+                "lanes": [{k: l[k] for k in ("name", "harness", "model", "output", "parallel",
+                                             "depends_on", "brief_sha256", "brief_src",
+                                             "max_runtime_min", "max_output_mb")}
+                          for l in m["lanes"]]}
+    (ws / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    print(f"  manifest: {ws}/manifest.json")
+    print("plan OK" if not warnings else "plan OK with warnings")
+
+
+# ------------------------------------------------------- models/harnesses ---
+
+def lmstudio_models():
+    rc, out, _ = mac("curl -s --max-time 10 http://127.0.0.1:1234/v1/models", timeout=30)
+    if rc != 0:
+        return None
+    try:
+        return [d["id"] for d in json.loads(out).get("data", [])]
+    except Exception:
+        return None
+
+
+def cmd_models(args):
+    h = args.harness
+    if h in (None, "codex"):
+        print("codex (ChatGPT Plus, runs on the Mac):")
+        for mdl in CODEX_MODELS:
+            mark = "  ← configured default" if mdl == CODEX_DEFAULT else ""
+            print(f"  {mdl}{mark}")
+    if h in (None, "muse"):
+        print("Muse (Muse CLI on the Mac):")
+        rc, out, _ = mac("\"$HOME/.local/bin/muse\" exec --list-models 2>/dev/null | head -40",
+                         timeout=40)
+        listed = [ln.strip() for ln in out.splitlines() if ln.strip()] if rc == 0 else []
+        if listed:
+            for ln in listed:
+                print(f"  {ln}")
+        else:
+            print(f"  {CLAUDE_DEFAULT}  ← default (live list unavailable over SSH; "
+                  f"any model id can be passed by name)")
+    if h in (None, "qwen", "acp", "lmstudio"):
+        print("lmstudio (serves qwen + acp lanes, live from the Mac):")
+        models = lmstudio_models()
+        if models is None:
+            print("  (LM Studio not answering at 127.0.0.1:1234 on the Mac)")
+        else:
+            for mdl in models:
+                print(f"  {mdl}")
+
+
+def cmd_harnesses(args):
+    script = "\n".join([
+        "echo '@@CODEX'",
+        "export PATH=\"/opt/homebrew/bin:$HOME/.npm-global/bin:$PATH\"; codex login status 2>&1 | head -2; "
+        "command -v codex >/dev/null && echo CODEX_BIN_OK || echo CODEX_BIN_MISSING",
+        "echo '@@CLAUDE'",
+        "[ -x \"$HOME/.local/bin/muse\" ] && \"$HOME/.local/bin/muse\" --version 2>&1 | head -1 || echo CLAUDE_MISSING",
+        "echo '@@QWEN'",
+        "[ -x \"$HOME/.local/bin/grok-local\" ] && echo GROK_OK || echo GROK_MISSING",
+        "curl -s --max-time 8 http://127.0.0.1:1234/v1/models | head -c 200; echo",
+        "echo '@@ACP'",
+        "[ -f \"$HOME/Projects/minimax-code/dist/cli.js\" ] && echo MCODE_OK || echo MCODE_MISSING",
+        "command -v node >/dev/null && node --version || echo NODE_MISSING",
+        "echo '@@END'",
+    ])
+    rc, out, _ = mac(script, timeout=90)
+    sections = {}
+    cur = None
+    for ln in out.splitlines():
+        if ln.startswith("@@"):
+            cur = ln[2:]
+            sections[cur] = []
+        elif cur:
+            sections[cur].append(ln)
+    def sec(k):
+        return "\n".join(sections.get(k, [])).strip()
+    codex_ok = "Logged in" in sec("CODEX")
+    print(f"{'✓' if codex_ok else '✗'} codex      — {sec('CODEX').splitlines()[0] if sec('CODEX') else 'no answer'}")
+    claude_s = sec("CLAUDE")
+    print(f"{'✓' if claude_s and 'MISSING' not in claude_s else '✗'} Muse     — {claude_s or 'no answer'}"
+          f" (launches via gui/501 LaunchAgent — plain SSH dies on the locked keychain)")
+    qwen_s = sec("QWEN")
+    lm_ok = '"data"' in qwen_s or '"id"' in qwen_s
+    print(f"{'✓' if 'GROK_OK' in qwen_s and lm_ok else '✗'} qwen       — grok-local "
+          f"{'present' if 'GROK_OK' in qwen_s else 'MISSING'}, LM Studio {'answering' if lm_ok else 'NOT answering'}")
+    acp_s = sec("ACP")
+    print(f"{'✓' if 'MCODE_OK' in acp_s else '✗'} acp        — mcode-local "
+          f"{'present' if 'MCODE_OK' in acp_s else 'MISSING'} ({acp_s.splitlines()[-1] if acp_s else ''})")
+    print("✓ juno       — via Juno: juno lanes are written to juno-manifest.json for Juno to spawn")
+
+
+# ------------------------------------------------------------------- main ---
+
+def main():
+    ap = argparse.ArgumentParser(prog="swarm", description="General-purpose swarm deployment CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init", help="scaffold a mission workspace")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_init)
+
+    p = sub.add_parser("plan", help="validate a mission and print its tree")
+    p.add_argument("-f", "--file", required=True)
+    p.set_defaults(fn=cmd_plan)
+
+    p = sub.add_parser("deploy", help="launch lanes wave by wave")
+    p.add_argument("-f", "--file", required=True)
+    p.add_argument("--only", help="comma-separated lane names")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--force", action="store_true", help="relaunch lanes whose output already exists")
+    p.set_defaults(fn=cmd_deploy)
+
+    p = sub.add_parser("status", help="live per-lane status (tree, --json, or --watch N)")
+    p.add_argument("target", help="mission name, workspace dir, or mission file")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--watch", type=int, metavar="N", help="re-render every N seconds")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("stop", help="emergency stop: one mission, one lane, or --all (+ global flag)")
+    p.add_argument("target", nargs="?")
+    p.add_argument("--lane", help="stop only this lane")
+    p.add_argument("--all", action="store_true", help="stop every mission AND set the global Mac flag")
+    p.set_defaults(fn=cmd_stop)
+
+    p = sub.add_parser("resume", help="explicitly clear stop flags (nothing auto-clears a stop)")
+    p.add_argument("target", nargs="?")
+    p.add_argument("--all", action="store_true", help="resume all missions AND clear the global Mac flag")
+    p.set_defaults(fn=cmd_resume)
+
+    p = sub.add_parser("restart", help="relaunch one lane from its mission definition")
+    p.add_argument("target")
+    p.add_argument("--lane", required=True)
+    p.add_argument("--fresh", action="store_true", help="archive the old output to <output>.prev-<ts> first")
+    p.set_defaults(fn=cmd_restart)
+
+    p = sub.add_parser("lanes", help="list lanes with their control surface")
+    p.add_argument("target")
+    p.set_defaults(fn=cmd_lanes)
+
+    p = sub.add_parser("logs", help="print or follow lane logs")
+    p.add_argument("target")
+    p.add_argument("lane", nargs="?")
+    p.add_argument("-f", "--follow", action="store_true")
+    p.add_argument("-n", "--lines", type=int, default=50)
+    p.set_defaults(fn=cmd_logs)
+
+    p = sub.add_parser("watch", help="live stream: events, log growth, anomaly alerts")
+    p.add_argument("target")
+    p.add_argument("--interval", type=int, default=5)
+    p.set_defaults(fn=cmd_watch)
+
+    p = sub.add_parser("models", help="list selectable models per harness")
+    p.add_argument("--harness", choices=["qwen", "codex", "muse", "acp", "lmstudio"])
+    p.set_defaults(fn=cmd_models)
+
+    p = sub.add_parser("harnesses", help="connection status per harness")
+    p.set_defaults(fn=cmd_harnesses)
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

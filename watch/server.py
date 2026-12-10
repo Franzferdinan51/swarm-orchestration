@@ -46,7 +46,11 @@ def mac_snapshot():
         "cd ~/code-agent-supplement 2>/dev/null && "
         "for f in render-v*.jsonl; do [ -e \"$f\" ] && echo \"$f|$(wc -l < \"$f\")\"; done; "
         "echo ---LOGTAIL---; tail -c 400 ~/code-agent-supplement/codex-research-hunks.log 2>/dev/null | tr '\\n' ' '; "
-        "echo; echo ---STOPPED---; cat ~/swarm-watch/STOPPED 2>/dev/null || echo NO"
+        "echo; echo ---QWENLANE---; "
+        "for f in ~/qwen-lane/progress-phase2.jsonl ~/qwen-lane/flags-phase2.jsonl; do "
+        "[ -e \"$f\" ] && echo \"$(basename $f)|$(stat -f %m \"$f\")|$(wc -l < \"$f\")\"; done; "
+        "echo \"procs|$(pgrep -f 'qwen-lane/p2-prompt' | wc -l | tr -d ' ')\"; "
+        "echo ---STOPPED---; cat ~/swarm-watch/STOPPED 2>/dev/null || echo NO"
     )
     try:
         proc = subprocess.Popen([MAC_CMD, script], stdout=subprocess.PIPE,
@@ -64,7 +68,7 @@ def mac_snapshot():
             return None
     except Exception:
         return None
-    data = {"files": {}, "renders": {}, "research_log_tail": "", "stopped_at": ""}
+    data = {"files": {}, "renders": {}, "research_log_tail": "", "stopped_at": "", "qwenlane": {}}
     section = "files"
     for line in out.splitlines():
         line = line.strip()
@@ -72,8 +76,17 @@ def mac_snapshot():
             section = "renders"; continue
         if line == "---LOGTAIL---":
             section = "log"; continue
+        if line == "---QWENLANE---":
+            section = "qwenlane"; continue
         if line == "---STOPPED---":
             section = "stopped"; continue
+        if section == "qwenlane" and "|" in line:
+            parts = line.split("|")
+            if parts[0] == "procs":
+                data["qwenlane"]["procs"] = int(parts[1])
+            elif len(parts) == 3:
+                data["qwenlane"][parts[0]] = {"mtime": float(parts[1]), "lines": int(parts[2])}
+            continue
         if section == "stopped":
             if line and line != "NO":
                 data["stopped_at"] = line
@@ -145,19 +158,51 @@ def build_state():
     members.append(member("codex", "Codex", "codex", "Grounding & verification team",
                           codex_task, codex_status,
                           output=codex_rounds_out, detail="gpt-6-luna · Mac", parent="juno"))
-    # Crew / build
-    v44 = "render-v4.4-minicpm5.jsonl" in mac["renders"] or "render-v4.4-minicpm5.jsonl" in mf
-    members.append(member("crew", "Build crew", "crew", "Dataset builds & Codex round runner",
-                          "Built v4.4 from the merged flag set" if v44 else "Building v4.4 from 993 merged flags",
-                          "done" if v44 else "working", detail="coordinator agent", parent="juno"))
+    # Crew / build — report the NEWEST build actually present, not a frozen version
+    import re as _re2
+    _vers = []
+    for _rn in mac["renders"]:
+        _vm = _re2.match(r"render-v(\d+)\.(\d+)-minicpm5\.jsonl", _rn)
+        if _vm:
+            _vers.append(((int(_vm.group(1)), int(_vm.group(2))), _rn))
+    if _vers:
+        _vers.sort()
+        _latest = _vers[-1][1]
+        _lrows = mac["renders"][_latest]
+        members.append(member("crew", "Build crew", "crew", "Dataset builds & Codex round runner",
+                              f"Built {_latest.replace('-minicpm5.jsonl', '')} candidate · gated",
+                              "done", output=f"{_lrows} rows", detail="coordinator agent", parent="juno"))
+    else:
+        members.append(member("crew", "Build crew", "crew", "Dataset builds & Codex round runner",
+                              "Building from the merged flag set", "working",
+                              detail="coordinator agent", parent="juno"))
     # Qwen ACP
     acp = mf.get("qwen4-v43-screen.md")
     members.append(member("qwen-acp", "Qwen · mcode-local ACP", "qwen", "Hermes-family A/B screen",
                           "Screening hermes + hermes-real via ACP" if not acp else "Screen delivered",
                           "done" if acp else "working", detail="Qwen4-35B-A3B · ACP session", parent="qwen"))
     # Qwen grok-local lanes
+    # g1 runs on the Mac (~/qwen-lane) — its live state comes from the snapshot's
+    # QWENLANE section, not a VM file (the VM file was its phase-1 artifact and
+    # read "done" while phase 2 was still running; Duckets flagged the gap).
+    ql = mac.get("qwenlane") or {}
+    prog = ql.get("progress-phase2.jsonl")
+    if prog:
+        batches = prog["lines"]
+        flags_n = (ql.get("flags-phase2.jsonl") or {}).get("lines", 0)
+        live = ql.get("procs", 0) > 0 or now - prog["mtime"] < 600
+        g1_status = "working" if live else ("done" if batches >= 18 else "working")
+        members.append(member("qwen-g1", "Qwen · grok-local 1", "qwen", "Local screening (free tier)",
+                              "Phase 2: SWE-rebench screen (18 batches)",
+                              g1_status,
+                              output=f"phase 2: {batches}/18 batches · {flags_n} flags",
+                              detail="Qwen4 · grok-local", parent="qwen"))
+    else:
+        st, outp, _ = lane("screen-lane-qwen.jsonl", "running")
+        members.append(member("qwen-g1", "Qwen · grok-local 1", "qwen", "Local screening (free tier)",
+                              "Verifying lane F's 89 flags, then SWE-rebench screen", st, output=outp,
+                              detail="Qwen4 · grok-local", parent="qwen"))
     for mid, name, task, fname in [
-        ("qwen-g1", "Qwen · grok-local 1", "Verifying lane F's 89 flags, then SWE-rebench screen", "screen-lane-qwen.jsonl"),
         ("qwen-g2", "Qwen · grok-local 2", "Screening bigcode + OpenCodeInstruct", "screen-lane-qwen3.jsonl"),
         ("qwen-g3", "Qwen · grok-local 3", "Screening UltraData + OpenCodeReasoning", "screen-lane-qwen4.jsonl"),
     ]:
