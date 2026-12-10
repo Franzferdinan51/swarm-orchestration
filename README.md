@@ -1,0 +1,95 @@
+# Swarm Orchestration
+
+Juno's multi-agent swarm architecture — the roster, doctrine, and tooling used to
+run parallel agent work (built and proven on the MiniCPM5 coder-dataset
+certification, December 2026). Juno orchestrates; harnesses and lanes do the
+volume; nothing ships on a first-pass verdict.
+
+## The tree
+
+```
+Juno (orchestrator — orchestration, adjudication, final verification)
+├── Codex (ChatGPT Plus) — grounding & verification team, audit rounds
+├── Muse CLI (muse-ember-1.1) — independent adjudication + semantic screens
+│   └── lanes M1–M4, lane G …
+├── Qwen4-35B-A3B (local, via grok-local / mcode-local ACP) — bulk screening
+│   └── lanes Q3 / Q4 / g1, ACP screens …
+└── Juno subagent lanes — direct screens, builds, research
+    └── lanes A–H, S1–S3, stage-2 builder …
+```
+
+Subagents branch off their respective top-level agent. The Swarm Watch UI
+renders exactly this tree (see `watch/`).
+
+## Doctrine
+
+- **Verification chain:** mcode-local produces fixes → Codex verifies →
+  **Juno personally does the final verification.** Only Juno's pass certifies.
+- **Cost tiers:** local models are free and carry the bulk volume (first-pass
+  screening, full reads, candidate generation). Codex does targeted audits.
+  Juno orchestrates, adjudicates, and verifies.
+- **The Qwen-check rule:** Qwen4 is fast and reliable, but no Qwen verdict —
+  flag *or* confirmation — ships without a higher-tier check.
+- **Grounding team:** Juno + Codex also do the research decisions rest on
+  (upstream comparisons, method checks) *before* dispositions are chosen.
+- **Parallel instances:** multiple local-model lanes and multiple Muse CLI
+  agents run concurrently; work is spread, not queued behind one member.
+- **Evidence standard:** a swarm member isn't "being used" until there's a
+  checkable artifact — session id, log header, output file. Delegating an
+  instruction to a crew is not using a member.
+
+## Lane contract
+
+Every lane works to the same contract (full text in `skill/SKILL.md`):
+
+- Targets are hash-verified before work begins (sha256 of the exact file).
+- Rows are addressed by physical LF line number — never `splitlines()`
+  (U+0085 NEL rows exist and silently shift addressing).
+- Flags carry the raw-line sha256 plus quoted evidence from the row itself.
+- Screeners read full rows; truncated prompt windows manufacture false flags.
+- Keeps are protected: a flag is a proposal, never a deletion. Everything is
+  adjudicated in full before anything is dropped, and drops are ledgered and
+  recoverable.
+
+## Safety
+
+- **Emergency stop:** a big red button on Swarm Watch (and a Juno-side lever)
+  writes a `STOPPED` flag; every swarm member checks the flag before any
+  launch/respawn/retry and stands down while it exists. The stop script kills
+  swarm workers only — LM Studio, loaded models, Hermes, and dashboards are
+  lifelines and are never touched. Only Duckets clears the flag.
+- **Watchdog:** a 30-minute census compares the live process roster against
+  the authorized roster, reports anomalies only, and re-runs the stop itself
+  if workers are alive >10 min after a stop flag.
+- **Active management:** the swarm is censused, not trusted. No rogue swarms.
+
+## Swarm Watch (`watch/`)
+
+Live visualization of the swarm as a tree over the dataset core.
+
+- `server.py` — VM-side state server (`/api/swarm`): builds the member tree
+  (each member carries a `parent`), dataset version chain, flag tallies, and
+  the STOPPED state. Mac data comes from one cached ssh snapshot,
+  stale-while-revalidate — requests never wait on ssh (a wedged snapshot once
+  froze the whole feed; the lock is now held only for the cache swap, and the
+  snapshot's process group is hard-killed on timeout).
+- `sync_loop.sh` — pushes the JSON to the serving host every 15 s;
+  timeout-guarded, and only validated non-empty JSON is ever pushed (an empty
+  push once blanked the feed).
+- `swarm-watch.html` — the page: Three.js dataset core, top-level agents
+  orbiting it, subagent lanes orbiting *their parent agent* with branch
+  beams; Members tab lists branches indented under their parents.
+- `emergency_stop.sh` — Juno's stop lever (runs the host-side stop script and
+  verifies worker counts fall to zero).
+
+## Layout
+
+- `skill/` — the swarm-orchestration skill (SKILL.md + lane tools:
+  `merge_flags.py` dedupes lane flags by hash with a cross-confirmation
+  report; `lane_brief.py` generates lane briefs).
+- `watch/` — Swarm Watch server, sync loop, page export, emergency stop.
+
+## Status
+
+Live. Born 2026-12-10 during the MiniCPM5 dataset certification swarm
+(20+ members across four model families). Maintained by Juno for Duckets.

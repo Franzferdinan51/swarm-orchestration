@@ -1,0 +1,813 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
+<title>Swarm Watch</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<style>
+:root{
+  --bg:#06080f; --bg2:#0a0e1a; --panel:#0d1322; --panel2:#11182c; --line:#1e2a47; --line2:#2a3a5f;
+  --text:#eef2ff; --muted:#8b96b3; --dim:#5d6a88;
+  --gold:#f5c542; --cyan:#22d3ee; --violet:#a78bfa; --green:#34d399; --orange:#fb923c; --slate:#7aa2f7;
+  --amber:#fbbf24; --red:#f87171; --pink:#f472b6;
+  --tabH:68px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font-family:Manrope,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--cyan)}
+button{font-family:inherit;cursor:pointer;min-height:44px}
+.mono{font-family:"JetBrains Mono",ui-monospace,monospace}
+
+/* HEADER */
+header{position:sticky;top:0;z-index:30;background:rgba(6,8,15,.92);backdrop-filter:blur(14px);border-bottom:1px solid var(--line);padding:12px 16px 10px}
+.hrow{display:flex;align-items:center;justify-content:space-between;gap:12px;max-width:1100px;margin:0 auto}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.orb{width:34px;height:34px;border-radius:50%;flex:0 0 34px;background:radial-gradient(circle at 35% 35%, #fff7cc, var(--gold) 38%, #7a5a00 78%);box-shadow:0 0 18px rgba(245,197,66,.55),0 0 42px rgba(245,197,66,.18);position:relative}
+.orb:after{content:"";position:absolute;inset:-7px;border:1px solid rgba(245,197,66,.35);border-radius:50%;transform:rotate(-18deg) scaleY(.45)}
+h1{font-size:19px;letter-spacing:.12em;font-weight:800;margin:0;line-height:1;white-space:nowrap}
+@media(max-width:430px){h1{font-size:16px;letter-spacing:.08em}.livepill{padding:6px 8px;font-size:10px}.orb{width:30px;height:30px;flex-basis:30px}}
+.sub{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:44vw}
+@media(min-width:600px){.sub{max-width:none}}
+.livebox{display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:0 0 auto}
+.livepill{display:inline-flex;align-items:center;gap:7px;padding:7px 10px;border-radius:999px;border:1px solid var(--line2);background:var(--panel);font-size:11px;letter-spacing:.14em;font-weight:800}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--amber);box-shadow:0 0 10px var(--amber)}
+.dot.on{background:#34d399;box-shadow:0 0 12px #34d399;animation:pulse 1.6s infinite}
+.dot.off{background:var(--amber);box-shadow:0 0 10px var(--amber)}
+@keyframes pulse{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.35);opacity:.65}}
+.clock{font-size:11px;color:var(--muted)}
+.clock b{color:var(--text);font-weight:700}
+
+/* LAYOUT */
+main{max-width:1100px;margin:0 auto;padding:14px 14px calc(var(--tabH) + max(env(safe-area-inset-bottom,0px), var(--bottom-padding,0px)) + 22px)}
+.panel{display:none}
+.panel.active{display:block}
+.label{font-size:11px;letter-spacing:.18em;text-transform:uppercase;color:var(--muted);font-weight:800;margin:18px 2px 10px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.label:first-child{margin-top:2px}
+.label span:last-child{letter-spacing:.02em;text-transform:none;font-weight:600;color:var(--dim);font-size:12px}
+
+/* 3D */
+.stagewrap{position:relative;border:1px solid var(--line);border-radius:20px;overflow:hidden;background:radial-gradient(120% 90% at 50% 0%, #131c36 0%, #070a14 58%, #05070d 100%);box-shadow:0 18px 50px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.05);min-height:380px}
+#stage{width:100%;height:min(62vh,560px);min-height:380px;display:block;touch-action:none;cursor:grab}
+#stage:active{cursor:grabbing}
+.corechip{position:absolute;left:50%;top:14px;transform:translateX(-50%);max-width:92%;background:rgba(6,10,20,.82);border:1px solid rgba(245,197,66,.35);backdrop-filter:blur(8px);border-radius:999px;padding:8px 13px;text-align:center;pointer-events:none;box-shadow:0 0 24px rgba(245,197,66,.12)}
+.corechip .f{font-size:12px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:78vw}
+.corechip .r{font-size:11px;color:var(--gold)}
+.hint{position:absolute;left:12px;bottom:12px;background:rgba(6,10,20,.75);border:1px solid var(--line);border-radius:999px;padding:6px 10px;font-size:11px;color:var(--muted);pointer-events:none}
+.legend{position:absolute;right:12px;bottom:12px;display:flex;flex-wrap:wrap;gap:5px;justify-content:flex-end;max-width:52%}
+@media(max-width:640px){.legend{left:12px;right:12px;bottom:50px;max-width:none;justify-content:flex-start}.hint{font-size:10.5px}}
+.lg{display:inline-flex;align-items:center;gap:5px;font-size:10px;letter-spacing:.06em;text-transform:uppercase;font-weight:700;color:#cbd5e1;background:rgba(6,10,20,.78);border:1px solid var(--line);padding:5px 7px;border-radius:999px}
+.lg i{width:7px;height:7px;border-radius:50%;display:block}
+.waiting{border:1px dashed #334155;border-radius:16px;padding:18px;text-align:center;background:rgba(13,19,34,.7);margin-top:12px}
+.waiting strong{display:block;font-size:15px}
+.waiting p{margin:6px 0 0;color:var(--muted);font-size:13px;line-height:1.5}
+.spinner{width:22px;height:22px;border-radius:50%;border:3px solid #1e293b;border-top-color:var(--gold);margin:0 auto 10px;animation:spin 0.9s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* detail card */
+.detail{margin-top:12px;border:1px solid var(--line2);border-radius:18px;background:linear-gradient(180deg,var(--panel2),var(--panel));padding:16px;display:none}
+.detail.show{display:block}
+.detail h3{margin:0;font-size:18px}
+.detail .role{color:var(--muted);font-size:13px;margin-top:2px}
+.kv{margin-top:12px;display:grid;gap:8px}
+.kv div{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.05);border-radius:12px;padding:10px 12px}
+.kv b{display:block;font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--dim);margin-bottom:4px}
+.kv span{font-size:13.5px;line-height:1.5;word-break:break-word}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:10px;letter-spacing:.12em;font-weight:800;padding:5px 8px;border-radius:999px;border:1px solid var(--line2);text-transform:uppercase;white-space:nowrap}
+.chip.working{color:#06121a;background:var(--cyan);border-color:transparent}
+.chip.active{color:var(--green);border-color:rgba(52,211,153,.4);background:rgba(52,211,153,.08)}
+.chip.done{color:var(--muted)}
+.chip.done:before{content:"✓";color:var(--green);font-weight:900}
+
+/* STATS */
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media(min-width:760px){.stats{grid-template-columns:repeat(4,1fr)}}
+.stat{border-radius:18px;padding:15px 14px;border:1px solid var(--line);background:linear-gradient(160deg,var(--panel2),var(--panel));position:relative;overflow:hidden;min-height:96px}
+.stat:before{content:"";position:absolute;inset:0 0 auto 0;height:2px;background:var(--c,#334155);box-shadow:0 0 18px var(--c,#334155)}
+.stat .k{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--muted);font-weight:800;line-height:1.4}
+.stat .v{font-size:30px;font-weight:800;letter-spacing:-.03em;margin-top:6px;line-height:1}
+.stat .s{font-size:12px;color:var(--dim);margin-top:5px;line-height:1.4;word-break:break-word}
+
+/* MEMBERS */
+.member{display:flex;gap:12px;padding:13px 12px;border:1px solid var(--line);border-radius:16px;background:var(--panel);margin-bottom:8px;align-items:flex-start;text-align:left;width:100%;color:var(--text)}
+.member:active{transform:scale(.995)}
+.mdot{width:12px;height:12px;border-radius:50%;flex:0 0 12px;margin-top:5px;box-shadow:0 0 12px currentColor}
+.mmain{flex:1;min-width:0}
+.mtop{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.mname{font-weight:800;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mrole{font-size:12px;color:var(--muted);margin-top:1px}
+.mtask{font-size:13px;line-height:1.5;margin-top:6px;color:#dbe4ff}
+.mout{font-size:12px;color:var(--dim);margin-top:5px;line-height:1.45;word-break:break-word}
+.mout b{color:var(--muted);font-weight:700}
+.member.child{margin-left:26px;width:calc(100% - 26px);border-style:dashed;background:linear-gradient(90deg,rgba(244,114,182,.07),var(--panel) 55%);position:relative}
+.member.child:before{content:"";position:absolute;left:-19px;top:22px;width:14px;height:22px;border-left:2px solid var(--line2);border-bottom:2px solid var(--line2);border-bottom-left-radius:10px}
+.branchline{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:700;color:var(--pink);margin-top:5px;line-height:1.4;word-break:break-word}
+.branchline .from{color:var(--muted);font-weight:600}
+.kidsline{display:block;font-size:11.5px;color:var(--dim);margin-top:5px;line-height:1.45}
+.kidsline b{color:var(--muted)}
+
+/* ACTIVITY */
+.chain{display:grid;gap:0}
+.crow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border:1px solid var(--line);background:var(--panel);margin-bottom:7px;border-radius:14px}
+.crow.newest{border-color:rgba(245,197,66,.55);background:linear-gradient(90deg, rgba(245,197,66,.12), var(--panel));box-shadow:0 0 22px rgba(245,197,66,.08)}
+.crow .file{font-weight:700;font-size:13.5px;word-break:break-all}
+.crow .rows{font-family:"JetBrains Mono",monospace;font-weight:700;white-space:nowrap}
+.crow .delta{font-size:11px;color:var(--muted);white-space:nowrap}
+@media(min-width:700px){.crow{margin-left:calc(var(--i)*18px)}}
+.barRow{margin-bottom:11px}
+.barTop{display:flex;justify-content:space-between;gap:10px;font-size:13px;margin-bottom:6px}
+.barTop b{font-weight:700;word-break:break-word}
+.track{height:10px;border-radius:999px;background:#16203a;overflow:hidden;border:1px solid rgba(255,255,255,.04)}
+.fill{height:100%;border-radius:999px;transition:width .6s ease}
+.event{display:flex;gap:11px;padding:11px 2px;border-bottom:1px solid rgba(30,42,71,.7)}
+.event:last-child{border-bottom:0}
+.etime{flex:0 0 64px;font-size:11px;color:var(--dim);font-weight:700;padding-top:2px;text-align:right}
+.etext{font-size:13.5px;line-height:1.55;color:#dbe4ff}
+.empty{border:1px dashed #2a3a5f;border-radius:16px;padding:20px;text-align:center;color:var(--muted);font-size:13.5px;line-height:1.6;background:rgba(13,19,34,.55)}
+
+/* TAB BAR */
+nav.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:40;background:rgba(7,10,18,.94);backdrop-filter:blur(16px);border-top:1px solid var(--line);padding:8px 10px calc(8px + max(env(safe-area-inset-bottom,0px), var(--bottom-padding,0px)))}
+.tabinner{max-width:560px;margin:0 auto;display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}
+.tabbtn{border:1px solid transparent;background:transparent;color:var(--muted);border-radius:14px;padding:7px 4px 6px;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:11px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;min-height:52px}
+.tabbtn svg{width:22px;height:22px}
+.tabbtn.on{color:var(--text);background:var(--panel2);border-color:var(--line2)}
+.tabbtn.on svg{color:var(--gold)}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+  <div class="hrow">
+    <div class="brand">
+      <div class="orb" aria-hidden="true"></div>
+      <div style="min-width:0">
+        <h1>SWARM WATCH</h1>
+        <div class="sub" id="headerSub">Dataset audit · live swarm</div>
+      </div>
+    </div>
+    <div class="livebox">
+      <div class="livepill"><span class="dot off" id="liveDot"></span><span id="liveText">CONNECTING</span></div>
+      <div class="clock mono" id="clockEl">feed — <b>waiting…</b></div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <!-- TAB 1 : 3D -->
+  <section class="panel active" id="panel-3d">
+    <div class="stagewrap">
+      <canvas id="stage" aria-label="3D swarm visualization. Drag to rotate, scroll or pinch to zoom, tap a node for details."></canvas>
+      <div class="corechip"><div class="f mono" id="coreFile">Awaiting dataset…</div><div class="r mono" id="coreRows">no feed yet</div></div>
+      <div class="hint">Drag to orbit · tap a node — sub-agents branch off their parent</div>
+      <div class="legend" id="legend"></div>
+    </div>
+
+    <div class="waiting" id="waiting3d">
+      <div class="spinner"></div>
+      <strong>Waiting for the swarm feed</strong>
+      <p>Polling <span class="mono">/api/swarm</span> every 5 seconds. The core, nodes and beams appear the moment the swarm reports — nothing here is simulated.</p>
+      <p class="mono" id="pollNote" style="font-size:11px;color:var(--dim)">last attempt —</p>
+    </div>
+
+    <div class="detail" id="detailCard"></div>
+
+    <div id="quickStats" style="display:none">
+      <div class="label"><span>Right now</span><span id="quickNote"></span></div>
+      <div class="stats" id="quickStatsGrid"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2 : MEMBERS -->
+  <section class="panel" id="panel-members">
+    <div class="label"><span>Overview</span><span>from the latest feed</span></div>
+    <div class="stats" id="statsGrid"></div>
+    <div class="label"><span>Members</span><span id="memberCount"></span></div>
+    <div id="memberList"></div>
+    <div class="empty" id="membersEmpty">Waiting for the swarm feed.<br>Member list fills in from <span class="mono">/api/swarm</span> — no placeholder members are shown.</div>
+  </section>
+
+  <!-- TAB 3 : ACTIVITY -->
+  <section class="panel" id="panel-activity">
+    <div class="label"><span>Version chain</span><span>newest first</span></div>
+    <div class="chain" id="chainEl"></div>
+    <div class="empty" id="chainEmpty">No chain yet — waiting for the swarm feed.</div>
+
+    <div class="label"><span>Flags by class</span><span id="flagsTotalNote"></span></div>
+    <div id="flagsEl"></div>
+    <div class="empty" id="flagsEmpty">No flag breakdown yet — waiting for the swarm feed.</div>
+
+    <div class="label"><span>Events</span><span>newest first</span></div>
+    <div id="eventsEl"></div>
+    <div class="empty" id="eventsEmpty">No events yet — waiting for the swarm feed.</div>
+  </section>
+</main>
+
+<nav class="tabbar" aria-label="Swarm Watch sections">
+  <div class="tabinner">
+    <button class="tabbtn on" data-tab="3d" aria-label="3D Swarm">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3.2"/><ellipse cx="12" cy="12" rx="10" ry="4.2" transform="rotate(-18 12 12)"/><circle cx="19" cy="7.5" r="1.4" fill="currentColor" stroke="none"/><circle cx="4.5" cy="15" r="1.2" fill="currentColor" stroke="none"/></svg>
+      3D Swarm
+    </button>
+    <button class="tabbtn" data-tab="members" aria-label="Members">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19c.6-3 2.7-4.5 5.5-4.5S13.9 16 14.5 19"/><circle cx="17" cy="9" r="2.4"/><path d="M15.5 14.7c2.3.2 4.3 1.6 4.9 4.3"/></svg>
+      Members
+    </button>
+    <button class="tabbtn" data-tab="activity" aria-label="Activity">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19V10M10 19V5M16 19v-8M22 19H2" stroke-linecap="round"/></svg>
+      Activity
+    </button>
+  </div>
+</nav>
+
+<script>
+(function(){
+"use strict";
+var KIND = {
+  orchestrator:{color:"#f5c542", three:0xf5c542, label:"Orchestrator", radius:3.1},
+  codex:{color:"#22d3ee", three:0x22d3ee, label:"Codex", radius:4.15},
+  crew:{color:"#a78bfa", three:0xa78bfa, label:"Crew", radius:4.85},
+  qwen:{color:"#34d399", three:0x34d399, label:"Qwen · local", radius:5.65},
+  muse:{color:"#fb923c", three:0xfb923c, label:"Muse", radius:6.45},
+  lane:{color:"#7aa2f7", three:0x7aa2f7, label:"Lane", radius:7.25},
+  subagent:{color:"#f472b6", three:0xf472b6, label:"Sub-agent", radius:8.05}
+};
+function kindOf(m){
+  if(!m) return "lane";
+  var raw=String(m.kind||"").toLowerCase().replace(/[\s_]+/g,"-");
+  if(KIND[raw]) return raw;
+  if(raw.indexOf("sub")!==-1 || raw==="s" || raw==="s-lane" || raw==="slane" || raw==="child" || raw==="branch") return "subagent";
+  var nm=String(m.name||m.id||"").trim();
+  // S1 / S2 / S3 … are Juno's own sub-agent lanes — they were falling through
+  // to the generic outer "lane" ring and getting lost among the Qwen lanes.
+  if(/^lane\s*S\d+/i.test(nm) || /^S\d+\b/.test(nm)) return "subagent";
+  return "lane";
+}
+function topByKind(members, kind){
+  for(var i=0;i<members.length;i++){ if(kindOf(members[i])===kind) return members[i]; }
+  return null;
+}
+function isLaneLike(m){
+  var k=kindOf(m);
+  if(k==="lane"||k==="subagent") return true;
+  var nm=String(m.name||"").trim();
+  if(/^(S|Q|M|C|G)\d+/i.test(nm)) return true;
+  if(/\blane\b/i.test(String(m.role||""))||/\blane\b/i.test(nm)) return true;
+  return false;
+}
+function explicitParent(m, members){
+  var cand=m.parent_id||m.parentId||m.parent||m.branch_of||m.branched_from||m.branches_from||m.owner||m.reports_to||m.spawned_by||null;
+  if(!cand) return null;
+  cand=String(cand);
+  var i, mm;
+  for(i=0;i<members.length;i++){ mm=members[i]; if(mm===m) continue; if(String(mm.id)===cand||String(mm.name)===cand) return mm; }
+  var low=cand.toLowerCase();
+  for(i=0;i<members.length;i++){ mm=members[i]; if(mm===m) continue; if(kindOf(mm)===low) return mm; if(String(mm.name||"").toLowerCase().indexOf(low)!==-1) return mm; }
+  if(low==="juno"||low==="you"||low==="orchestrator") return topByKind(members,"orchestrator");
+  return null;
+}
+/* Who does this member branch off? Explicit parent field wins; otherwise
+   infer from the lane naming the swarm actually uses:
+   S lanes -> Orchestrator (Juno), Q and g lanes -> Qwen, C -> Codex, M -> Muse. */
+function parentOf(m, members){
+  if(!m||!members||!members.length) return null;
+  var ex=explicitParent(m, members); if(ex && ex!==m) return ex;
+  var k=kindOf(m);
+  var nm=String(m.name||m.id||"").trim();
+  var role=String(m.role||"").toLowerCase();
+  if(k==="subagent" || /^S\d+\b/.test(nm) || /^lane\s*S\d+/i.test(nm)){
+    var orch=topByKind(members,"orchestrator");
+    if(orch && orch!==m) return orch;
+    return null;
+  }
+  if(k==="lane" || isLaneLike(m)){
+    var hay=(String(m.task||"")+" "+String(m.detail||"")+" "+role).toLowerCase();
+    var p=null;
+    if(/^[QG]\d*/i.test(nm) || role.indexOf("qwen")!==-1 || hay.indexOf("qwen")!==-1) p=topByKind(members,"qwen");
+    else if(/^C\d/i.test(nm) || role.indexOf("codex")!==-1 || hay.indexOf("codex")!==-1) p=topByKind(members,"codex");
+    else if(/^M\d/i.test(nm) || role.indexOf("muse")!==-1 || hay.indexOf("muse")!==-1) p=topByKind(members,"muse");
+    else if(hay.indexOf("orchestrator")!==-1 || hay.indexOf("juno")!==-1) p=topByKind(members,"orchestrator");
+    if(p && p!==m) return p;
+  }
+  return null;
+}
+function childrenOf(members, parent){
+  return (members||[]).filter(function(x){ var p=parentOf(x, members); return p && parent && String(p.id)===String(parent.id); });
+}
+function orderedMembers(members){
+  // Parents first, each immediately followed by its branches (S lanes under
+  // the orchestrator, Q lanes under Qwen, and so on).
+  var out=[], placed={};
+  function push(m){ if(!placed[m.id]){ placed[m.id]=true; out.push(m); } }
+  members.forEach(function(m){ if(!parentOf(m, members)) push(m); });
+  // second pass in original order so every branch lands right after its parent
+  var expanded=[];
+  out.forEach(function(m){
+    expanded.push(m);
+    childrenOf(members, m).forEach(function(c){ expanded.push(c); placed[c.id]=true; });
+  });
+  members.forEach(function(m){ if(!placed[m.id]) expanded.push(m); });
+  return expanded;
+}
+function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];}); }
+function fmt(n){ return (n==null||isNaN(n)) ? "—" : Number(n).toLocaleString("en-US"); }
+function rel(ts){
+  if(!ts) return "";
+  var d = Math.max(0, Math.floor(Date.now()/1000) - ts);
+  if(d < 8) return "just now";
+  if(d < 60) return d+"s ago";
+  if(d < 3600) return Math.floor(d/60)+"m ago";
+  if(d < 86400) return Math.floor(d/3600)+"h ago";
+  return Math.floor(d/86400)+"d ago";
+}
+function clockStr(sec){
+  if(!sec) return null;
+  try{ return new Date(sec*1000).toLocaleTimeString("en-US",{hour:"numeric",minute:"2-digit",second:"2-digit"}); }catch(e){ return null; }
+}
+
+/* ---------- state ---------- */
+var state = { data:null, ok:false, lastAttempt:null, lastOk:null, selectedId:null };
+
+/* ---------- tabs ---------- */
+var tabBtns = Array.prototype.slice.call(document.querySelectorAll(".tabbtn"));
+function showTab(name){
+  tabBtns.forEach(function(b){ b.classList.toggle("on", b.getAttribute("data-tab")===name); });
+  ["3d","members","activity"].forEach(function(t){
+    document.getElementById("panel-"+t).classList.toggle("active", t===name);
+  });
+  if(name==="3d"){ resize3D(); }
+  window.scrollTo({top:0, behavior:"smooth"});
+}
+tabBtns.forEach(function(b){ b.addEventListener("click", function(){ showTab(b.getAttribute("data-tab")); }); });
+
+/* ---------- legend ---------- */
+document.getElementById("legend").innerHTML = Object.keys(KIND).map(function(k){
+  return '<span class="lg"><i style="background:'+KIND[k].color+'"></i>'+esc(KIND[k].label)+'</span>';
+}).join("");
+
+/* ============================================================
+   THREE.JS SCENE
+============================================================ */
+var canvas = document.getElementById("stage");
+var renderer=null, scene=null, camera=null, core=null, coreWire=null, particles=null, coreLight=null;
+var nodes = {}; // id -> {group, mesh, sprite, beam, member, angle, radius, y, cur:Vector3, target:Vector3, phase}
+var camTheta=0.6, camPhi=1.05, camDist=13.5, camTargetTheta=0.6, camTargetPhi=1.05, camTargetDist=13.5;
+var dragging=false, lastX=0, lastY=0, lastPinch=0, downX=0, downY=0, downT=0, autoRotate=true;
+
+function makeLabel(text, colorHex, done){
+  var c=document.createElement("canvas"); c.width=512; c.height=128;
+  var x=c.getContext("2d");
+  var label=(done?"✓ ":"")+text;
+  x.font="700 44px Manrope, system-ui, sans-serif";
+  x.textAlign="center"; x.textBaseline="middle";
+  var w=Math.min(480, x.measureText(label).width+36);
+  x.fillStyle="rgba(5,8,16,0.78)";
+  var rx=(512-w)/2;
+  x.beginPath();
+  if(x.roundRect){ x.roundRect(rx,28,w,68,34); } else { x.rect(rx,28,w,68); }
+  x.fill();
+  x.strokeStyle=colorHex; x.globalAlpha=0.55; x.lineWidth=2; x.stroke(); x.globalAlpha=1;
+  x.fillStyle= done ? "#9fb0d0" : "#ffffff";
+  x.fillText(label,256,63);
+  var tex=new THREE.CanvasTexture(c); tex.minFilter=THREE.LinearFilter;
+  var mat=new THREE.SpriteMaterial({map:tex, transparent:true, depthTest:false});
+  var sp=new THREE.Sprite(mat); sp.scale.set(2.15,0.54,1); sp.renderOrder=10;
+  return sp;
+}
+
+function drawFallback(){
+  try{
+    var w=canvas.clientWidth||360, h=canvas.clientHeight||380;
+    canvas.width=w*2; canvas.height=h*2;
+    var x=canvas.getContext("2d"); if(!x) return; x.scale(2,2);
+    var cx=w/2, cy=h/2;
+    var g=x.createRadialGradient(cx,cy,10,cx,cy,190); g.addColorStop(0,"rgba(245,197,66,.28)"); g.addColorStop(1,"rgba(245,197,66,0)");
+    x.fillStyle=g; x.beginPath(); x.arc(cx,cy,190,0,7); x.fill();
+    [52,86,120,154].forEach(function(r,i){ x.strokeStyle="rgba(122,162,247,"+(0.20-i*0.03)+")"; x.lineWidth=1; x.beginPath(); x.ellipse(cx,cy,r*1.45,r*0.62,-0.32,0,7); x.stroke(); });
+    x.fillStyle="#f5c542"; x.beginPath(); x.arc(cx,cy,26,0,7); x.fill();
+    x.fillStyle="#fff3c4"; x.beginPath(); x.arc(cx-8,cy-9,9,0,7); x.fill();
+    x.fillStyle="#cbd5e1"; x.font="600 12px system-ui, sans-serif"; x.textAlign="center";
+    x.fillText("3D engine loads from CDN — core preview", cx, cy+78);
+    x.fillStyle="#64748b"; x.font="500 11px system-ui, sans-serif";
+    x.fillText("Live nodes appear here once the feed connects", cx, cy+96);
+  }catch(e){}
+}
+function init3D(){
+  if(!window.THREE){ drawFallback(); window.addEventListener("resize", drawFallback); return; }
+  renderer=new THREE.WebGLRenderer({canvas:canvas, antialias:true, alpha:true});
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));
+  scene=new THREE.Scene();
+  scene.fog=new THREE.FogExp2(0x06080f, 0.028);
+  camera=new THREE.PerspectiveCamera(52, 1, 0.1, 100);
+
+  scene.add(new THREE.AmbientLight(0x8899bb, 0.55));
+  var key=new THREE.DirectionalLight(0xffffff,0.7); key.position.set(5,8,6); scene.add(key);
+  coreLight=new THREE.PointLight(0xf5c542, 1.6, 30); scene.add(coreLight);
+
+  // core: solid + wireframe icosahedron
+  var geo=new THREE.IcosahedronGeometry(1.25,1);
+  core=new THREE.Mesh(geo, new THREE.MeshStandardMaterial({color:0x2a2110, emissive:0xf5c542, emissiveIntensity:0.55, roughness:0.35, metalness:0.4, flatShading:true}));
+  scene.add(core);
+  coreWire=new THREE.Mesh(new THREE.IcosahedronGeometry(1.48,1), new THREE.MeshBasicMaterial({color:0xf5c542, wireframe:true, transparent:true, opacity:0.35}));
+  scene.add(coreWire);
+  var halo=new THREE.Mesh(new THREE.SphereGeometry(2.0,32,32), new THREE.MeshBasicMaterial({color:0xf5c542, transparent:true, opacity:0.05, side:THREE.BackSide}));
+  scene.add(halo);
+
+  // orbit rings — top-level families only; sub-agents orbit their parent, not the core
+  Object.keys(KIND).forEach(function(k){
+    if(k==="subagent") return;
+    var r=KIND[k].radius;
+    var pts=[]; for(var i=0;i<=90;i++){ var a=i/90*Math.PI*2; pts.push(new THREE.Vector3(Math.cos(a)*r,0,Math.sin(a)*r)); }
+    var lg=new THREE.BufferGeometry().setFromPoints(pts);
+    var ring=new THREE.Line(lg, new THREE.LineBasicMaterial({color:KIND[k].three, transparent:true, opacity:0.13}));
+    ring.rotation.x=0; scene.add(ring);
+  });
+
+  // particle field
+  var N=700, pos=new Float32Array(N*3);
+  for(var i=0;i<N;i++){
+    var rr=3+Math.random()*8.5, th=Math.random()*Math.PI*2, ph=Math.acos(2*Math.random()-1);
+    pos[i*3]=rr*Math.sin(ph)*Math.cos(th); pos[i*3+1]=(rr*Math.cos(ph))*0.55; pos[i*3+2]=rr*Math.sin(ph)*Math.sin(th);
+  }
+  var pg=new THREE.BufferGeometry(); pg.setAttribute("position", new THREE.BufferAttribute(pos,3));
+  particles=new THREE.Points(pg, new THREE.PointsMaterial({color:0x8fb4ff, size:0.055, transparent:true, opacity:0.65}));
+  scene.add(particles);
+
+  resize3D();
+  requestAnimationFrame(tick);
+}
+function resize3D(){
+  if(!renderer) return;
+  var w=canvas.clientWidth||canvas.parentElement.clientWidth, h=canvas.clientHeight||420;
+  renderer.setSize(w,h,false);
+  camera.aspect=w/h; camera.updateProjectionMatrix();
+}
+window.addEventListener("resize", resize3D);
+
+/* pointer controls: drag rotate, wheel + pinch zoom, tap select */
+canvas.addEventListener("pointerdown", function(e){ dragging=true; lastX=downX=e.clientX; lastY=downY=e.clientY; downT=Date.now(); autoRotate=false; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener("pointermove", function(e){
+  if(!dragging) return;
+  var dx=e.clientX-lastX, dy=e.clientY-lastY; lastX=e.clientX; lastY=e.clientY;
+  camTargetTheta -= dx*0.006;
+  camTargetPhi = Math.max(0.25, Math.min(1.45, camTargetPhi - dy*0.005));
+});
+canvas.addEventListener("pointerup", function(e){
+  dragging=false;
+  var moved=Math.hypot(e.clientX-downX, e.clientY-downY);
+  if(moved<7 && Date.now()-downT<450){ pick(e); }
+  setTimeout(function(){ autoRotate=true; }, 4000);
+});
+canvas.addEventListener("wheel", function(e){ e.preventDefault(); camTargetDist=Math.max(7,Math.min(22, camTargetDist + e.deltaY*0.012)); autoRotate=false; setTimeout(function(){autoRotate=true;},3000); }, {passive:false});
+canvas.addEventListener("touchmove", function(e){
+  if(e.touches.length===2){
+    var d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX, e.touches[0].clientY-e.touches[1].clientY);
+    if(lastPinch){ camTargetDist=Math.max(7,Math.min(22, camTargetDist - (d-lastPinch)*0.03)); }
+    lastPinch=d;
+  }
+},{passive:true});
+canvas.addEventListener("touchend", function(){ lastPinch=0; });
+
+var raycaster=null, mouseV=null;
+function pick(e){
+  if(!window.THREE || !scene) return;
+  raycaster = raycaster || new THREE.Raycaster();
+  mouseV = mouseV || new THREE.Vector2();
+  var r=canvas.getBoundingClientRect();
+  mouseV.x=((e.clientX-r.left)/r.width)*2-1;
+  mouseV.y=-((e.clientY-r.top)/r.height)*2+1;
+  raycaster.setFromCamera(mouseV, camera);
+  var meshes=[]; Object.keys(nodes).forEach(function(id){ meshes.push(nodes[id].mesh); });
+  var hits=raycaster.intersectObjects(meshes);
+  if(hits.length){
+    var id=hits[0].object.userData.mid;
+    selectMember(id, true);
+  }
+}
+
+var clockT=0;
+function tick(){
+  requestAnimationFrame(tick);
+  if(!renderer) return;
+  clockT+=0.016;
+  if(autoRotate && !dragging) camTargetTheta += 0.0016;
+  camTheta += (camTargetTheta-camTheta)*0.08;
+  camPhi += (camTargetPhi-camPhi)*0.08;
+  camDist += (camTargetDist-camDist)*0.08;
+  camera.position.set(
+    camDist*Math.sin(camPhi)*Math.sin(camTheta),
+    camDist*Math.cos(camPhi)*0.9 + 1.2,
+    camDist*Math.sin(camPhi)*Math.cos(camTheta)
+  );
+  camera.lookAt(0,0.2,0);
+  if(core){ core.rotation.y+=0.0035; core.rotation.x+=0.0012; var s=1+Math.sin(clockT*1.4)*0.03; core.scale.set(s,s,s); }
+  if(coreWire){ coreWire.rotation.y-=0.0022; coreWire.rotation.z+=0.001; }
+  if(particles){ particles.rotation.y+=0.0006; }
+  Object.keys(nodes).forEach(function(id){
+    var n=nodes[id];
+    var parent = n.parentId ? nodes[n.parentId] : null;
+    var working = n.member.status==="working";
+    if(parent){
+      // Branch: orbit the parent agent itself, close in, so the tree reads
+      // at a glance — S lanes circle the orchestrator, Q lanes circle Qwen…
+      n.branchAngle += working ? 0.0075 : 0.0042;
+      var br=1.5;
+      var px=parent.group.position.x, py=parent.group.position.y, pz=parent.group.position.z;
+      n.target.set(
+        px + Math.cos(n.branchAngle)*br,
+        py + Math.sin(n.branchAngle*1.35 + n.phase)*0.38 + 0.12,
+        pz + Math.sin(n.branchAngle)*br
+      );
+      n.group.position.lerp(n.target, 0.07);
+    } else {
+      n.angle += working ? 0.0028 : 0.0016;
+      var tilt = n.tilt;
+      n.target.set(Math.cos(n.angle)*n.radius, Math.sin(n.angle*1.7+ n.phase)*0.45 + tilt, Math.sin(n.angle)*n.radius);
+      n.group.position.lerp(n.target, 0.045);
+    }
+    var base = working ? 1+Math.sin(clockT*4+n.phase)*0.22 : 1;
+    if(parent) base *= 0.78; // branches sit a touch smaller than their parent
+    var sc = (state.selectedId===id ? base*1.45 : base);
+    n.mesh.scale.set(sc,sc,sc);
+    if(n.beam){
+      var pos=n.beam.geometry.attributes.position.array;
+      // start: parent position for a branch, the core for a top-level node
+      pos[0]=parent?parent.group.position.x:0; pos[1]=parent?parent.group.position.y:0; pos[2]=parent?parent.group.position.z:0;
+      pos[3]=n.group.position.x; pos[4]=n.group.position.y; pos[5]=n.group.position.z;
+      n.beam.geometry.attributes.position.needsUpdate=true;
+      if(parent){
+        // branch lines stay visible — that line IS the parent/child link
+        n.beam.material.opacity = working ? (0.75+Math.sin(clockT*4+n.phase)*0.25) : 0.5;
+        n.beam.visible = true;
+      } else {
+        n.beam.material.opacity = working ? (0.45+Math.sin(clockT*4+n.phase)*0.25) : 0;
+        n.beam.visible = working;
+      }
+    }
+  });
+  renderer.render(scene,camera);
+}
+
+function syncNodes(members){
+  if(!window.THREE || !scene) return;
+  var seen={};
+  // group indices per kind for even spacing (top-level rings)
+  var byKind={};
+  members.forEach(function(m){ var k=kindOf(m); (byKind[k]=byKind[k]||[]).push(m); });
+  // branch bookkeeping: parent per member + index among that parent's children
+  var parentIds={}, childIdx={}, childCount={};
+  members.forEach(function(m){
+    var p=parentOf(m, members);
+    parentIds[m.id]= p ? p.id : null;
+    if(p){ childIdx[m.id]=(childCount[p.id]||0); childCount[p.id]=(childCount[p.id]||0)+1; }
+  });
+  // parents first so a branch can spawn next to its parent on the same poll
+  var ordered=orderedMembers(members);
+  ordered.forEach(function(m){
+    seen[m.id]=true;
+    var k=kindOf(m), def=KIND[k];
+    var parentId=parentIds[m.id];
+    var siblings=byKind[k], idx=siblings.indexOf(m);
+    var angle=(idx/Math.max(1,siblings.length))*Math.PI*2 + k.length; // stable-ish offset per kind
+    var tilt=(idx%3-1)*0.55;
+    var branchAngle=((childIdx[m.id]||0)/Math.max(1,childCount[parentId]||1))*Math.PI*2;
+    if(nodes[m.id]){
+      var ex=nodes[m.id];
+      var statusChanged = ex.member.status!==m.status || ex.member.name!==m.name || kindOf(ex.member)!==k;
+      ex.member=m; ex.radius=def.radius; ex.tilt=tilt;
+      if(ex.parentId!==parentId){ ex.parentId=parentId; if(parentId) ex.branchAngle=branchAngle; }
+      if(statusChanged){
+        ex.mesh.material.color.setHex(def.three);
+        ex.mesh.material.emissive.setHex(def.three);
+        ex.mesh.material.emissiveIntensity = m.status==="done" ? 0.25 : (m.status==="working" ? 0.95 : 0.6);
+        ex.mesh.material.opacity = m.status==="done" ? 0.75 : 1;
+        if(ex.beam) ex.beam.material.color.setHex(def.three);
+        var old=ex.sprite; ex.group.remove(old); if(old.material.map) old.material.map.dispose(); old.material.dispose();
+        ex.sprite=makeLabel(m.name, def.color, m.status==="done"); ex.sprite.position.y=0.62; ex.group.add(ex.sprite);
+      }
+      return;
+    }
+    var group=new THREE.Group();
+    var mesh=new THREE.Mesh(
+      new THREE.SphereGeometry(parentId?0.26:0.30, 24, 24),
+      new THREE.MeshStandardMaterial({color:def.three, emissive:def.three, emissiveIntensity: m.status==="done"?0.25:(m.status==="working"?0.95:0.6), roughness:0.3, metalness:0.2, transparent:true, opacity: m.status==="done"?0.75:1})
+    );
+    mesh.userData.mid=m.id;
+    group.add(mesh);
+    var sprite=makeLabel(m.name, def.color, m.status==="done"); sprite.position.y=0.62; group.add(sprite);
+    // beam: to the parent for a branch, to the core for a top-level node
+    var bg=new THREE.BufferGeometry(); bg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6),3));
+    var beam=new THREE.Line(bg, new THREE.LineBasicMaterial({color:def.three, transparent:true, opacity:0.5}));
+    scene.add(beam);
+    var parentNode= parentId ? nodes[parentId] : null;
+    if(parentNode){
+      group.position.copy(parentNode.group.position);
+      group.position.x+=Math.cos(branchAngle)*1.5; group.position.z+=Math.sin(branchAngle)*1.5;
+    } else {
+      group.position.set(Math.cos(angle)*def.radius, tilt, Math.sin(angle)*def.radius);
+    }
+    scene.add(group);
+    nodes[m.id]={group:group, mesh:mesh, sprite:sprite, beam:beam, member:m, angle:angle, radius:def.radius, tilt:tilt, phase:Math.random()*6.28, target:new THREE.Vector3(), parentId:parentId, branchAngle:branchAngle};
+  });
+  Object.keys(nodes).forEach(function(id){
+    if(!seen[id]){
+      scene.remove(nodes[id].group); scene.remove(nodes[id].beam);
+      delete nodes[id];
+      if(state.selectedId===id){ state.selectedId=null; renderDetail(); }
+    }
+  });
+}
+
+/* ---------- selection / detail ---------- */
+function selectMember(id, scroll){
+  state.selectedId=id;
+  renderDetail();
+  renderMembers(); // highlight not needed but keeps chips fresh
+  if(scroll){
+    var el=document.getElementById("detailCard");
+    if(el) el.scrollIntoView({behavior:"smooth", block:"nearest"});
+  }
+}
+function memberById(id){ if(!state.data) return null; var f=state.data.members.filter(function(m){return m.id===id;}); return f[0]||null; }
+function statusChip(s){ return '<span class="chip '+esc(s)+'">'+esc(s)+'</span>'; }
+function renderDetail(){
+  var card=document.getElementById("detailCard");
+  var m=state.selectedId ? memberById(state.selectedId) : null;
+  if(!m){ card.className="detail"; card.innerHTML=""; return; }
+  var def=KIND[kindOf(m)];
+  var all=(state.data&&state.data.members)||[];
+  var parent=parentOf(m, all);
+  var kids=childrenOf(all, m);
+  var parentDef= parent ? KIND[kindOf(parent)] : null;
+  card.className="detail show";
+  card.style.borderColor=def.color+"66";
+  card.innerHTML =
+    '<div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start"><div><h3>'+esc(m.name)+'</h3><div class="role">'+esc(m.role||"")+'</div></div>'+statusChip(m.status)+'</div>'+
+    '<div class="kv">'+
+    (parent?'<div><b>Branches from</b><span style="color:'+parentDef.color+'">↳ ● '+esc(parent.name)+'</span><span style="color:var(--muted)"> — '+esc(parentDef.label)+'</span></div>':"")+
+    (m.task?'<div><b>Task</b><span>'+esc(m.task)+'</span></div>':"")+
+    (m.output?'<div><b>Output</b><span class="mono" style="font-size:12.5px">'+esc(m.output)+'</span></div>':"")+
+    (m.detail?'<div><b>Detail</b><span>'+esc(m.detail)+'</span></div>':"")+
+    (kids.length?'<div><b>Branches</b><span>'+kids.map(function(c){return esc(c.name);}).join(" · ")+'</span></div>':"")+
+    '<div><b>Family</b><span style="color:'+def.color+'">● '+esc(def.label)+'</span></div>'+
+    '</div>';
+}
+
+/* ---------- rendering: stats / members / activity ---------- */
+function codexRounds(data){
+  if(data.totals && typeof data.totals.codex_rounds==="number") return data.totals.codex_rounds;
+  if(typeof data.codex_rounds==="number") return data.codex_rounds;
+  if(typeof data.codex_rounds_done==="number") return data.codex_rounds_done;
+  // derive: highest "round N" mentioned in codex members / events, else codex members done
+  var max=0, found=false;
+  var scan=function(t){ if(!t) return; var mm=String(t).match(/round\s*(\d+)/ig); if(mm){ mm.forEach(function(s){ var n=parseInt(s.replace(/\D+/g,""),10); if(!isNaN(n)){ found=true; if(n>max) max=n; } }); } };
+  (data.members||[]).forEach(function(m){ if(m.kind==="codex"){ scan(m.task); scan(m.detail); scan(m.name); } });
+  (data.events||[]).forEach(function(e){ scan(e.text); });
+  if(found) return max;
+  return (data.members||[]).filter(function(m){return m.kind==="codex" && m.status==="done";}).length;
+}
+function statTiles(data){
+  var total=(data.members||[]).length;
+  var done=(data.members||[]).filter(function(m){return m.status==="done";}).length;
+  var tiles=[
+    {k:"Current dataset rows", v:fmt(data.dataset?data.dataset.current_rows:null), s:data.dataset?esc(data.dataset.current_file||""):"", c:"#f5c542"},
+    {k:"Unique flags", v:fmt(data.totals?data.totals.flags_unique:null), s:"confirmed defective rows", c:"#f87171"},
+    {k:"Codex rounds done", v:fmt(codexRounds(data)), s:"independent audit rounds", c:"#22d3ee"},
+    {k:"Members done", v: total? (done+" / "+total) : "—", s: total? Math.round(done/total*100)+"% of the swarm finished" : "", c:"#34d399"}
+  ];
+  return tiles.map(function(t){
+    return '<div class="stat" style="--c:'+t.c+'"><div class="k">'+t.k+'</div><div class="v mono">'+t.v+'</div><div class="s">'+t.s+'</div></div>';
+  }).join("");
+}
+function renderAll(){
+  var data=state.data;
+  var waiting=document.getElementById("waiting3d");
+  if(!data){
+    waiting.style.display="block";
+    document.getElementById("quickStats").style.display="none";
+    return;
+  }
+  waiting.style.display="none";
+  // header + core
+  if(data.dataset){
+    document.getElementById("coreFile").textContent=data.dataset.current_file||"Dataset";
+    document.getElementById("coreRows").textContent=fmt(data.dataset.current_rows)+" rows";
+    document.getElementById("headerSub").textContent=(data.dataset.current_file||"Dataset audit")+" · live swarm";
+  }
+  var tiles=statTiles(data);
+  document.getElementById("statsGrid").innerHTML=tiles;
+  document.getElementById("quickStatsGrid").innerHTML=tiles;
+  document.getElementById("quickStats").style.display="block";
+  var working=(data.members||[]).filter(function(m){return m.status==="working";}).length;
+  var active=(data.members||[]).filter(function(m){return m.status==="active";}).length;
+  document.getElementById("quickNote").textContent=working+" working · "+active+" active";
+  syncNodes(data.members||[]);
+  renderMembers();
+  renderActivity();
+  renderDetail();
+}
+function renderMembers(){
+  var data=state.data; if(!data) return;
+  var list=document.getElementById("memberList");
+  var members=data.members||[];
+  document.getElementById("membersEmpty").style.display= members.length? "none":"block";
+  document.getElementById("memberCount").textContent= members.length? members.length+" in the swarm":"";
+  list.innerHTML=orderedMembers(members).map(function(m){
+    var def=KIND[kindOf(m)];
+    var parent=parentOf(m, members);
+    var kids= parent ? [] : childrenOf(members, m);
+    var parentDef= parent ? KIND[kindOf(parent)] : null;
+    return '<button class="member'+(parent?" child":"")+'" data-mid="'+esc(m.id)+'" style="color:var(--text)">'+
+      '<span class="mdot" style="background:'+def.color+';color:'+def.color+'"></span>'+
+      '<span class="mmain"><span class="mtop"><span class="mname">'+esc(m.name)+'</span>'+statusChip(m.status)+'</span>'+
+      '<span class="mrole" style="display:block">'+esc(m.role||"")+'</span>'+
+      (parent?'<span class="branchline">↳ branched from <span style="color:'+parentDef.color+'">'+esc(parent.name)+'</span> <span class="from">· '+esc(parentDef.label)+'</span></span>':"")+
+      (m.task?'<span class="mtask" style="display:block">'+esc(m.task)+'</span>':"")+
+      (m.output?'<span class="mout" style="display:block"><b>Output —</b> <span class="mono">'+esc(m.output)+'</span></span>':"")+
+      (kids.length?'<span class="kidsline"><b>Branches —</b> '+kids.map(function(c){return esc(c.name);}).join(" · ")+'</span>':"")+
+      '</span></button>';
+  }).join("");
+  Array.prototype.forEach.call(list.querySelectorAll(".member"), function(el){
+    el.addEventListener("click", function(){ selectMember(el.getAttribute("data-mid"), false); showTab("3d"); setTimeout(function(){ document.getElementById("detailCard").scrollIntoView({behavior:"smooth",block:"nearest"}); },80); });
+  });
+}
+var CLASS_COLORS={"A":"#f87171","B":"#fb923c","C":"#fbbf24","truncated-hunk":"#a78bfa","instruction-solution-mismatch":"#22d3ee"};
+function renderActivity(){
+  var data=state.data; if(!data) return;
+  // chain — newest first as given? API chain order unknown; show as provided, highlight first/current
+  var chain=(data.dataset && data.dataset.chain) ? data.dataset.chain.slice() : [];
+  var chainEl=document.getElementById("chainEl");
+  document.getElementById("chainEmpty").style.display= chain.length? "none":"block";
+  chainEl.innerHTML=chain.map(function(c,i){
+    var prev=chain[i+1];
+    var delta= prev && typeof c.rows==="number" && typeof prev.rows==="number" ? (c.rows-prev.rows) : null;
+    var isCurrent = data.dataset && c.file===data.dataset.current_file;
+    return '<div class="crow'+(isCurrent||i===0?" newest":"")+'" style="--i:'+i+'"><div><div class="file mono">'+esc(c.file)+'</div>'+(delta!==null?'<div class="delta">'+(delta>0?"+":"")+fmt(delta)+' rows vs previous</div>':"")+'</div><div class="rows">'+fmt(c.rows)+'</div></div>';
+  }).join("");
+  // flags by class
+  var byClass=(data.totals && data.totals.flags_by_class) ? data.totals.flags_by_class : {};
+  var keys=Object.keys(byClass);
+  var totalFlags = data.totals && typeof data.totals.flags_unique==="number" ? data.totals.flags_unique : keys.reduce(function(a,k){return a+(byClass[k]||0);},0);
+  var maxV=keys.reduce(function(a,k){return Math.max(a,byClass[k]||0);},0)||1;
+  document.getElementById("flagsEmpty").style.display= keys.length? "none":"block";
+  document.getElementById("flagsTotalNote").textContent= keys.length? fmt(totalFlags)+" unique flags":"";
+  document.getElementById("flagsEl").innerHTML=keys.sort(function(a,b){return (byClass[b]||0)-(byClass[a]||0);}).map(function(k){
+    var v=byClass[k]||0, col=CLASS_COLORS[k]||"#7aa2f7";
+    var pct= totalFlags? Math.round(v/totalFlags*100) : 0;
+    return '<div class="barRow"><div class="barTop"><b>Class '+esc(k)+'</b><span class="mono">'+fmt(v)+' · '+pct+'%</span></div><div class="track"><div class="fill" style="width:'+Math.max(2,Math.round(v/maxV*100))+'%;background:'+col+';box-shadow:0 0 14px '+col+'"></div></div></div>';
+  }).join("");
+  // events newest first
+  var evs=(data.events||[]).slice().sort(function(a,b){return (b.ts||0)-(a.ts||0);});
+  document.getElementById("eventsEmpty").style.display= evs.length? "none":"block";
+  document.getElementById("eventsEl").innerHTML=evs.map(function(e){
+    return '<div class="event"><div class="etime">'+esc(rel(e.ts))+'</div><div class="etext">'+esc(e.text)+'</div></div>';
+  }).join("");
+}
+
+/* ---------- polling ---------- */
+var liveDot=document.getElementById("liveDot"), liveText=document.getElementById("liveText"), clockEl=document.getElementById("clockEl");
+function setLive(ok){
+  liveDot.className="dot "+(ok?"on":"off");
+  liveText.textContent= ok? "LIVE" : "FEED OFFLINE";
+  liveText.style.color= ok? "#34d399" : "var(--amber)";
+}
+function updateClock(){
+  var gen= state.data && state.data.generated_at ? state.data.generated_at : null;
+  var t=clockStr(gen);
+  clockEl.innerHTML= t? ('feed — <b>'+esc(t)+'</b>'+(state.lastOk?' · '+esc(rel(state.lastOk)):''))
+                      : 'feed — <b>waiting…</b>';
+  document.getElementById("pollNote").textContent="last attempt — "+(state.lastAttempt? clockStr(state.lastAttempt)||"—" : "—")+(state.ok?" · connected":" · unreachable, retrying");
+  // refresh relative times in events
+  if(state.data) renderActivity();
+}
+function poll(){
+  state.lastAttempt=Math.floor(Date.now()/1000);
+  fetch("/api/swarm", {cache:"no-store", headers:{"Accept":"application/json"}})
+    .then(function(r){ if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); })
+    .then(function(j){
+      if(!j || typeof j!=="object") throw new Error("bad feed");
+      state.data=j; state.ok=true; state.lastOk=Math.floor(Date.now()/1000);
+      setLive(true); renderAll(); updateClock();
+    })
+    .catch(function(){
+      state.ok=false; setLive(false); updateClock();
+    });
+}
+/* placeholder stat tiles while waiting (no invented numbers) */
+(function(){
+  var ph=[["Current dataset rows","#f5c542"],["Unique flags","#f87171"],["Codex rounds done","#22d3ee"],["Members done","#34d399"]]
+    .map(function(t){ return '<div class="stat" style="--c:'+t[1]+'"><div class="k">'+t[0]+'</div><div class="v mono">—</div><div class="s">waiting for feed</div></div>'; }).join("");
+  document.getElementById("statsGrid").innerHTML=ph;
+})();
+init3D();
+poll();
+setInterval(poll, 5000);
+setInterval(updateClock, 15000);
+updateClock();
+})();
+</script>
+</body>
+</html>

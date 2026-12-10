@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Swarm Watch server — serves the Three.js page and /api/swarm.
+
+Data sources (all real, no fixtures):
+- VM lane outputs in ~/workspace/code-agent-model/*.jsonl (counts + mtimes)
+- Mac (via ~/bin/mac-ssh, cached): codex verdicts/logs, dataset renders,
+  qwen screen output in ~/code-agent-supplement and the Desktop folder.
+Stdlib only. Port 8790.
+"""
+import json, os, subprocess, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VM_DIR = os.path.expanduser("~/workspace/code-agent-model")
+HERE = os.path.dirname(os.path.abspath(__file__))
+MAC_CMD = os.path.expanduser("~/bin/mac-ssh")
+CACHE = {"mac": None, "mac_ts": 0, "refreshing": False}
+LOCK = threading.Lock()
+
+def count_lines(path):
+    try:
+        with open(path, "rb") as f:
+            return sum(1 for _ in f)
+    except OSError:
+        return None
+
+def fstat(path):
+    try:
+        st = os.stat(path)
+        return {"exists": True, "mtime": st.st_mtime, "bytes": st.st_size}
+    except OSError:
+        return {"exists": False, "mtime": 0, "bytes": 0}
+
+def vm_file(name):
+    p = os.path.join(VM_DIR, name)
+    s = fstat(p)
+    s["lines"] = count_lines(p) if s["exists"] else None
+    return s
+
+def mac_snapshot():
+    """One ssh call: supplement + Desktop listings with mtimes/sizes, plus row counts of renders."""
+    script = (
+        "cd ~/code-agent-supplement 2>/dev/null && for f in codex-verify*.md codex-research-hunks.md "
+        "qwen4-v43-screen.md render-v*.jsonl; do [ -e \"$f\" ] && stat -f '%N|%m|%z' \"$f\"; done; "
+        "echo ---DESKTOP---; cd ~/Desktop/minicpm5-dataset-fix/mac-supplement 2>/dev/null && "
+        "for f in render-v*.jsonl; do [ -e \"$f\" ] && echo \"$f|$(wc -l < \"$f\")\"; done; "
+        "echo ---LOGTAIL---; tail -c 400 ~/code-agent-supplement/codex-research-hunks.log 2>/dev/null | tr '\\n' ' '; "
+        "echo; echo ---STOPPED---; cat ~/swarm-watch/STOPPED 2>/dev/null || echo NO"
+    )
+    try:
+        proc = subprocess.Popen([MAC_CMD, script], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+        try:
+            out = proc.communicate(timeout=20)[0]
+        except subprocess.TimeoutExpired:
+            # Kill the whole group: mac-ssh grandchildren can hold the pipe open
+            # past a plain child kill and wedge the caller (the 2026-12-10 freeze).
+            try:
+                os.killpg(proc.pid, 9)
+            except Exception:
+                pass
+            proc.communicate()
+            return None
+    except Exception:
+        return None
+    data = {"files": {}, "renders": {}, "research_log_tail": "", "stopped_at": ""}
+    section = "files"
+    for line in out.splitlines():
+        line = line.strip()
+        if line == "---DESKTOP---":
+            section = "renders"; continue
+        if line == "---LOGTAIL---":
+            section = "log"; continue
+        if line == "---STOPPED---":
+            section = "stopped"; continue
+        if section == "stopped":
+            if line and line != "NO":
+                data["stopped_at"] = line
+            continue
+        if section == "files" and "|" in line:
+            name, mtime, size = line.rsplit("|", 2)
+            data["files"][os.path.basename(name)] = {"mtime": float(mtime), "bytes": int(size)}
+        elif section == "renders" and "|" in line:
+            name, rows = line.rsplit("|", 1)
+            data["renders"][name] = int(rows)
+        elif section == "log":
+            data["research_log_tail"] += line
+    return data
+
+def _refresh_mac():
+    snap = mac_snapshot()
+    with LOCK:
+        if snap is not None:
+            CACHE["mac"] = snap
+        CACHE["mac_ts"] = time.time()
+        CACHE["refreshing"] = False
+
+def get_mac():
+    # Stale-while-revalidate: requests NEVER wait on ssh. The old version held
+    # LOCK across the snapshot; one wedged ssh froze the whole feed (2026-12-10).
+    with LOCK:
+        stale = CACHE["mac"] is None or time.time() - CACHE["mac_ts"] > 20
+        if stale and not CACHE["refreshing"]:
+            CACHE["refreshing"] = True
+            threading.Thread(target=_refresh_mac, daemon=True).start()
+        return CACHE["mac"]
+
+def member(mid, name, kind, role, task, status, output=None, detail="", parent=None):
+    return {"id": mid, "name": name, "kind": kind, "role": role, "task": task,
+            "status": status, "output": output or "", "detail": detail,
+            "parent": parent}
+
+def build_state():
+    now = time.time()
+    mac = get_mac() or {"files": {}, "renders": {}, "research_log_tail": ""}
+    mf = mac["files"]
+
+    def lane(fname, label):
+        s = vm_file(fname)
+        if s["exists"]:
+            return ("done", f"{s['lines']} records", s["mtime"])
+        return ("working", label, 0)
+
+    members = []
+    members.append(member("juno", "Juno", "orchestrator", "Orchestrator · grounding & verification",
+                          "Running the board; personal final verification is the last step", "active",
+                          detail="muse (orchestrator)"))
+    # Codex: rounds done per verdict files; research working if log fresh and no findings file
+    rounds = sorted(k for k in mf if k.startswith("codex-verify") and k.endswith(".md"))
+    research_done = "codex-research-hunks.md" in mf
+    research_working = ("codex-research-hunks.log" in mf and not research_done
+                        and now - mf.get("codex-research-hunks.log", {}).get("mtime", 0) < 600)
+    codex_status = "working" if research_working else "active"
+    codex_task = ("Researching: are the 879 corrupt hunks upstream or pipeline-made?"
+                  if research_working else "Audit rounds complete" if rounds else "Standing by")
+    members.append(member("codex", "Codex", "codex", "Grounding & verification team",
+                          codex_task, codex_status,
+                          output=", ".join(rounds[-3:]), detail="gpt-6-luna · Mac", parent="juno"))
+    # Crew / build
+    v44 = "render-v4.4-minicpm5.jsonl" in mac["renders"] or "render-v4.4-minicpm5.jsonl" in mf
+    members.append(member("crew", "Build crew", "crew", "Dataset builds & Codex round runner",
+                          "Built v4.4 from the merged flag set" if v44 else "Building v4.4 from 993 merged flags",
+                          "done" if v44 else "working", detail="coordinator agent", parent="juno"))
+    # Qwen ACP
+    acp = mf.get("qwen4-v43-screen.md")
+    members.append(member("qwen-acp", "Qwen · mcode-local ACP", "qwen", "Hermes-family A/B screen",
+                          "Screening hermes + hermes-real via ACP" if not acp else "Screen delivered",
+                          "done" if acp else "working", detail="Qwen4-35B-A3B · ACP session", parent="qwen"))
+    # Qwen grok-local lanes
+    for mid, name, task, fname in [
+        ("qwen-g1", "Qwen · grok-local 1", "Verifying lane F's 89 flags, then SWE-rebench screen", "screen-lane-qwen.jsonl"),
+        ("qwen-g2", "Qwen · grok-local 2", "Screening bigcode + OpenCodeInstruct", "screen-lane-qwen3.jsonl"),
+        ("qwen-g3", "Qwen · grok-local 3", "Screening UltraData + OpenCodeReasoning", "screen-lane-qwen4.jsonl"),
+    ]:
+        st, outp, _ = lane(fname, "running")
+        members.append(member(mid, name, "qwen", "Local screening (free tier)", task, st, output=outp,
+                              detail="Qwen4 · grok-local", parent="qwen"))
+    # Muse lanes
+    for mid, name, task, fname in [
+        ("muse-m1", "Muse · lane M1", "Re-adjudicating the 79 test-count flags", "adj-lane-m1.jsonl"),
+        ("muse-m2", "Muse · lane M2", "Re-adjudicating 30 semantic flags", "adj-lane-m2.jsonl"),
+    ]:
+        st, outp, _ = lane(fname, "running")
+        members.append(member(mid, name, "muse", "Independent adjudication", task, st, output=outp,
+                              detail="muse-ember-1.1", parent="muse"))
+    # Juno subagent lanes A-G
+    lane_defs = [
+        ("lane-a", "Lane A", "Round-19 adjudication 1/3", "classd-lane-a.jsonl"),
+        ("lane-b", "Lane B", "Round-19 adjudication 2/3", "classd-lane-b.jsonl"),
+        ("lane-c", "Lane C", "Round-19 adjudication 3/3", "classd-lane-c.jsonl"),
+        ("lane-d", "Lane D", "Semantic screen · hermes", "screen-lane-d.jsonl"),
+        ("lane-e", "Lane E", "Semantic screen · hermes-real + trendyol", "screen-lane-e.jsonl"),
+        ("lane-f", "Lane F", "Semantic screen · grok/mcode traces", "screen-lane-f.jsonl"),
+        ("lane-g", "Lane G", "Task-data integrity · Muse CLI screen", "screen-lane-g.jsonl"),
+        ("lane-h", "Lane H", "HF backfill pool — replacing dropped rows", "backfill-pool.jsonl"),
+        ("research", "Research Agent", "HF expansion survey — growing the dataset back", "EXPANSION-RESEARCH.md"),
+        ("stage2", "Stage-2 Builder", "Semantic backfill build → v4.7 candidate", "render-v4.7-minicpm5.jsonl"),
+        ("lane-m3", "Muse Lanes M3", "Ember 1.1 ×3 — semantic screen of the 879 backfilled rows", "adj-lane-m3a.jsonl", "muse"),
+        ("lane-m4", "Muse Lanes M4", "Ember 1.1 — pool + expansion screens (took Qwen's queue)", "adj-lane-m4.jsonl", "muse"),
+        ("lane-s1", "Lane S1", "UltraData screen (Qwen relief)", "screen-lane-s1.jsonl", "juno"),
+        ("lane-s2", "Lane S2", "OpenCodeReasoning screen (Qwen relief)", "screen-lane-s2.jsonl", "juno"),
+        ("lane-s3", "Lane S3", "bigcode screen (Qwen relief)", "screen-lane-s3.jsonl", "juno"),
+    ]
+    for mid, name, task, fname, *rest in lane_defs:
+        st, outp, _ = lane(fname, "")
+        parent = rest[0] if rest else ("muse" if mid == "lane-g" else "juno")
+        members.append(member(mid, name, "lane", "Subagent lane", task, st, output=outp, parent=parent))
+    # Top-level harness nodes (parents of the lane families)
+    def fam_status(ids):
+        sts = [m["status"] for m in members if m["id"] in ids]
+        return "working" if "working" in sts else ("active" if "active" in sts else "done")
+    members.append(member("qwen", "Qwen4", "qwen", "Local model · grok-local / mcode-local ACP",
+                          "First-pass screening at scale (free tier)", fam_status({"qwen-acp", "qwen-g1", "qwen-g2", "qwen-g3"}),
+                          detail="qwen4-35b-a3b-mlx-ad · LM Studio", parent="juno"))
+    members.append(member("muse", "Muse CLI", "muse", "Independent adjudication harness",
+                          "Ember 1.1 lanes — adjudication and semantic screens", fam_status({"muse-m1", "muse-m2", "lane-m3", "lane-m4", "lane-g"}),
+                          detail="muse-ember-1.1", parent="juno"))
+
+    # Dataset chain from Mac renders (skip superseded intermediates)
+    chain = []
+    for name, rows in sorted(mac["renders"].items()):
+        if "superseded" in name:
+            continue
+        chain.append({"file": name, "rows": rows})
+    current = chain[-1] if chain else {"file": "render-v4.3-minicpm5.jsonl", "rows": 20752}
+
+    merged = vm_file("merged-flags-v44.jsonl")
+    by_class = {}
+    if merged["exists"]:
+        with open(os.path.join(VM_DIR, "merged-flags-v44.jsonl")) as f:
+            for ln in f:
+                try:
+                    by_class[json.loads(ln).get("class", "?")] = by_class.get(json.loads(ln).get("class", "?"), 0) + 1
+                except Exception:
+                    pass
+
+    # Events from artifact mtimes
+    ev = []
+    labels = {
+        "classd-lane-a.jsonl": "Lane A landed — round-19 slice 1 adjudicated",
+        "classd-lane-b.jsonl": "Lane B landed — round-19 slice 2 adjudicated",
+        "classd-lane-c.jsonl": "Lane C landed — round-19 slice 3 adjudicated",
+        "screen-lane-d.jsonl": "Lane D landed — hermes screen",
+        "screen-lane-e.jsonl": "Lane E landed — hermes-real + trendyol screen",
+        "screen-lane-f.jsonl": "Lane F landed — 89 class-B flags in grok/mcode traces",
+        "screen-lane-g.jsonl": "Lane G landed — 883 corrupt hunks found in task data",
+        "merged-flags-v44.jsonl": "Flag sets merged — unique drop set by hash",
+        "screen-lane-qwen.jsonl": "Qwen (grok-local 1) verification landed",
+        "screen-lane-qwen3.jsonl": "Qwen (grok-local 2) screen landed",
+        "screen-lane-qwen4.jsonl": "Qwen (grok-local 3) screen landed",
+        "adj-lane-m1.jsonl": "Muse M1 adjudication landed",
+        "adj-lane-m2.jsonl": "Muse M2 adjudication landed",
+    }
+    for fname, label in labels.items():
+        s = vm_file(fname)
+        if s["exists"]:
+            txt = label
+            if s["lines"] is not None and fname != "merged-flags-v44.jsonl":
+                txt += f" ({s['lines']} records)"
+            ev.append({"ts": s["mtime"], "text": txt})
+    for fname, info in mf.items():
+        if fname.startswith("codex-verify"):
+            ev.append({"ts": info["mtime"], "text": f"Codex verdict written — {fname}"})
+        if fname == "qwen4-v43-screen.md":
+            ev.append({"ts": info["mtime"], "text": "Qwen ACP screen delivered — qwen4-v43-screen.md"})
+        if fname == "codex-research-hunks.md":
+            ev.append({"ts": info["mtime"], "text": "Codex hunk-provenance research delivered"})
+    ev.sort(key=lambda e: e["ts"], reverse=True)
+
+    stopped_at = (mac or {}).get("stopped_at", "")
+    return {
+        "generated_at": now,
+        "stopped": bool(stopped_at),
+        "stopped_at": stopped_at,
+        "dataset": {"current_file": current["file"], "current_rows": current["rows"], "chain": chain},
+        "totals": {"flags_unique": merged["lines"] or 0, "flags_by_class": by_class},
+        "members": members,
+        "events": ev[:14],
+    }
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_GET(self):
+        if self.path.startswith("/api/swarm"):
+            body = json.dumps(build_state()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path in ("/", "/index.html"):
+            p = os.path.join(HERE, "index.html")
+            if os.path.exists(p):
+                body = open(p, "rb").read()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                body = b"Swarm Watch: UI not deployed yet. /api/swarm is live."
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        else:
+            self.send_response(404); self.end_headers()
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", 8790), H).serve_forever()
