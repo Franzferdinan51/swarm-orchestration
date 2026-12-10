@@ -506,11 +506,19 @@ function pick(e){
   }
 }
 
-var clockT=0;
-function tick(){
+var clockT=0, clockStart=null;
+function tick(now){
   requestAnimationFrame(tick);
   if(!renderer) return;
-  clockT+=0.016;
+  // Drive motion from the rAF timestamp (real elapsed time), not a fixed
+  // per-frame step: dropped frames or a 120Hz display can no longer change
+  // the orbit speed or make the scene lurch to catch up.
+  if(typeof now==="number"){
+    if(clockStart===null) clockStart=now;
+    clockT=(now-clockStart)/1000;
+  } else {
+    clockT+=0.016;
+  }
   if(autoRotate && !dragging) camTargetTheta += 0.0016;
   camTheta += (camTargetTheta-camTheta)*0.08;
   camPhi += (camTargetPhi-camPhi)*0.08;
@@ -532,7 +540,15 @@ function tick(){
     // family's ring around the core, spread across the full circle. The
     // parent/child connection is drawn by the beam below (branch -> parent),
     // never by crowding branches around their parent.
-    n.angle += working ? 0.0028 : 0.0016;
+    // Angle is DERIVED from the node's fixed slot plus one continuous
+    // clock — never incremented-and-reset. The 5s feed poll used to write
+    // the raw slot back into n.angle (see syncNodes), rewinding every node
+    // by the ~0.5 rad it had travelled since the last poll: that was the
+    // visible "setback" jerk. Deriving from clockT makes a poll with an
+    // unchanged roster a no-op for motion, and every node on a ring now
+    // shares the same angular speed, so the even spread holds instead of
+    // working nodes slowly bunching into idle ones.
+    n.angle = (n.slot||0) + clockT * 0.1;
     var tilt = n.tilt;
     n.target.set(Math.cos(n.angle)*n.radius, Math.sin(n.angle*1.7+ n.phase)*0.45 + tilt, Math.sin(n.angle)*n.radius);
     n.group.position.lerp(n.target, 0.045);
@@ -599,7 +615,12 @@ function syncNodes(members){
       var ex=nodes[m.id];
       var statusChanged = ex.member.status!==m.status || ex.member.name!==m.name || kindOf(ex.member)!==k;
       ex.member=m; ex.radius=def.radius; ex.tilt=tilt; ex.kidCount=childCount[m.id]||0;
-      ex.angle=angle; // every node follows the wide ring spread as the roster changes
+      // Store the slot ONLY — never touch ex.angle here. tick() derives the
+      // live angle from slot + the continuous clock, so re-polling the same
+      // roster changes nothing and the orbit never snaps back. If the roster
+      // really changed, the new slot shifts the target and the position
+      // lerp in tick() glides the node to it instead of teleporting.
+      ex.slot=angle;
       ex.parentId=parentId;
       if(statusChanged){
         ex.mesh.material.color.setHex(def.three);
@@ -624,9 +645,10 @@ function syncNodes(members){
     var bg=new THREE.BufferGeometry(); bg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6),3));
     var beam=new THREE.Line(bg, new THREE.LineBasicMaterial({color:def.three, transparent:true, opacity:0.5}));
     scene.add(beam);
-    group.position.set(Math.cos(angle)*def.radius, tilt, Math.sin(angle)*def.radius);
+    var startAngle=angle + clockT * 0.1;
+    group.position.set(Math.cos(startAngle)*def.radius, tilt, Math.sin(startAngle)*def.radius);
     scene.add(group);
-    nodes[m.id]={group:group, mesh:mesh, sprite:sprite, beam:beam, member:m, angle:angle, radius:def.radius, tilt:tilt, phase:Math.random()*6.28, target:new THREE.Vector3(), parentId:parentId, kidCount:childCount[m.id]||0};
+    nodes[m.id]={group:group, mesh:mesh, sprite:sprite, beam:beam, member:m, slot:angle, angle:startAngle, radius:def.radius, tilt:tilt, phase:Math.random()*6.28, target:new THREE.Vector3(), parentId:parentId, kidCount:childCount[m.id]||0};
   });
   Object.keys(nodes).forEach(function(id){
     if(!seen[id]){
