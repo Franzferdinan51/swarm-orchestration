@@ -175,7 +175,7 @@ nav.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:40;background:rgba(7,1
     <div class="stagewrap">
       <canvas id="stage" aria-label="3D swarm visualization. Drag to rotate, scroll or pinch to zoom, tap a node for details."></canvas>
       <div class="corechip"><div class="f mono" id="coreFile">Awaiting dataset…</div><div class="r mono" id="coreRows">no feed yet</div></div>
-      <div class="hint">Drag to orbit · tap a node — sub-agents branch off their parent</div>
+      <div class="hint">Drag to orbit · tap a node — lines link each branch to its parent</div>
       <div class="legend" id="legend"></div>
     </div>
 
@@ -373,7 +373,6 @@ var canvas = document.getElementById("stage");
 var renderer=null, scene=null, camera=null, core=null, coreWire=null, particles=null, coreLight=null;
 var nodes = {}; // id -> {group, mesh, sprite, beam, member, angle, radius, y, cur:Vector3, target:Vector3, phase}
 var camTheta=0.6, camPhi=1.05, camDist=16.5, camTargetTheta=0.6, camTargetPhi=1.05, camTargetDist=16.5;
-var BRANCH_R=2.45; // orbit radius of a branch around its parent — wide enough for labels to stay readable
 var dragging=false, lastX=0, lastY=0, lastPinch=0, downX=0, downY=0, downT=0, autoRotate=true;
 
 function makeLabel(text, colorHex, done){
@@ -529,32 +528,16 @@ function tick(){
     var n=nodes[id];
     var parent = n.parentId ? nodes[n.parentId] : null;
     var working = n.member.status==="working";
-    if(parent){
-      // Branch: orbit the parent agent itself, on a wide satellite ring, so
-      // the tree reads at a glance — S lanes circle the orchestrator,
-      // Q lanes circle Qwen, M lanes circle Muse…
-      n.branchAngle += working ? 0.005 : 0.0028;
-      var px=parent.group.position.x, py=parent.group.position.y, pz=parent.group.position.z;
-      n.target.set(
-        px + Math.cos(n.branchAngle)*BRANCH_R,
-        py + Math.sin(n.branchAngle*1.35 + n.phase)*0.5 + 0.15,
-        pz + Math.sin(n.branchAngle)*BRANCH_R
-      );
-      n.group.position.lerp(n.target, 0.07);
-      if(n.branchRing){ n.branchRing.visible=false; }
-    } else {
-      n.angle += working ? 0.0028 : 0.0016;
-      var tilt = n.tilt;
-      n.target.set(Math.cos(n.angle)*n.radius, Math.sin(n.angle*1.7+ n.phase)*0.45 + tilt, Math.sin(n.angle)*n.radius);
-      n.group.position.lerp(n.target, 0.045);
-    }
-    // keep this parent's satellite ring glued to it, shown only while it has branches
-    if(!parent && n.branchRing){
-      n.branchRing.visible = (n.kidCount||0)>0;
-      if(n.branchRing.visible) n.branchRing.position.copy(n.group.position);
-    }
+    // Original wide layout: EVERY node — branches included — rides its
+    // family's ring around the core, spread across the full circle. The
+    // parent/child connection is drawn by the beam below (branch -> parent),
+    // never by crowding branches around their parent.
+    n.angle += working ? 0.0028 : 0.0016;
+    var tilt = n.tilt;
+    n.target.set(Math.cos(n.angle)*n.radius, Math.sin(n.angle*1.7+ n.phase)*0.45 + tilt, Math.sin(n.angle)*n.radius);
+    n.group.position.lerp(n.target, 0.045);
     var base = working ? 1+Math.sin(clockT*4+n.phase)*0.22 : 1;
-    if(parent) base *= 0.78; // branches sit a touch smaller than their parent
+    if(parent) base *= 0.85; // branches sit a touch smaller than top-level agents
     else if((n.kidCount||0)>0) base *= 1.3; // parents with branches read bigger than lone nodes
     var sc = (state.selectedId===id ? base*1.45 : base);
     n.mesh.scale.set(sc,sc,sc);
@@ -584,36 +567,40 @@ function syncNodes(members){
   // group indices per kind for even spacing (top-level rings)
   var byKind={};
   members.forEach(function(m){ var k=kindOf(m); (byKind[k]=byKind[k]||[]).push(m); });
-  // branch bookkeeping: parent per member + index among that parent's children
-  var parentIds={}, childIdx={}, childCount={};
+  // branch bookkeeping: parent per member (drives the beams + detail card)
+  // and how many branches each parent has (drives the parent's size).
+  var parentIds={}, childCount={};
   members.forEach(function(m){
     var p=parentOf(m, members);
     parentIds[m.id]= p ? p.id : null;
-    if(p){ childIdx[m.id]=(childCount[p.id]||0); childCount[p.id]=(childCount[p.id]||0)+1; }
+    if(p){ childCount[p.id]=(childCount[p.id]||0)+1; }
   });
-  // Top-level spread: every parent / lone agent gets its own even slot on the
-  // FULL circle (golden-angle order), so families land on opposite sides of
-  // the core instead of bunching into one arc. Family is still read from the
-  // ring radius (kind) and from the branches orbiting each parent.
-  var topIds=members.filter(function(m){ return !parentIds[m.id]; }).map(function(m){ return m.id; });
-  var topSlot={};
-  topIds.forEach(function(id,i){ topSlot[id]=(i*2.39996)%(Math.PI*2); });
-  // parents first so a branch can spawn next to its parent on the same poll
+  // Wide spread, like the original layout: within each family ring, members
+  // (branches included) take EVEN slots around the full circle, and each ring
+  // is phase-staggered so families don't line up on the same spokes. A lone
+  // family member sits at its ring's phase; nobody shares an arc.
+  var kindKeys=Object.keys(KIND);
+  var ringSlot={};
+  Object.keys(byKind).forEach(function(k){
+    var list=byKind[k];
+    var phase=kindKeys.indexOf(k)*0.62;
+    list.forEach(function(m,i){ ringSlot[m.id]= phase + (list.length>1 ? (i/list.length)*Math.PI*2 : 0); });
+  });
+  // parents first so a branch's beam target exists on the same poll
   var ordered=orderedMembers(members);
   ordered.forEach(function(m){
     seen[m.id]=true;
     var k=kindOf(m), def=KIND[k];
     var parentId=parentIds[m.id];
     var siblings=byKind[k], idx=siblings.indexOf(m);
-    var angle= parentId ? 0 : (topSlot[m.id]||0);
+    var angle= ringSlot[m.id]||0;
     var tilt=((idx%3)-1)*0.55;
-    var branchAngle=((childIdx[m.id]||0)/Math.max(1,childCount[parentId]||1))*Math.PI*2;
     if(nodes[m.id]){
       var ex=nodes[m.id];
       var statusChanged = ex.member.status!==m.status || ex.member.name!==m.name || kindOf(ex.member)!==k;
       ex.member=m; ex.radius=def.radius; ex.tilt=tilt; ex.kidCount=childCount[m.id]||0;
-      if(!parentId) ex.angle=angle; // follow the wide spread as the roster changes
-      if(ex.parentId!==parentId){ ex.parentId=parentId; if(parentId) ex.branchAngle=branchAngle; }
+      ex.angle=angle; // every node follows the wide ring spread as the roster changes
+      ex.parentId=parentId;
       if(statusChanged){
         ex.mesh.material.color.setHex(def.three);
         ex.mesh.material.emissive.setHex(def.three);
@@ -633,29 +620,17 @@ function syncNodes(members){
     mesh.userData.mid=m.id;
     group.add(mesh);
     var sprite=makeLabel(m.name, def.color, m.status==="done"); sprite.position.y=0.62; group.add(sprite);
-    // beam: to the parent for a branch, to the core for a top-level node
+    // beam: to the parent for a branch (the visible connection), to the core otherwise
     var bg=new THREE.BufferGeometry(); bg.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6),3));
     var beam=new THREE.Line(bg, new THREE.LineBasicMaterial({color:def.three, transparent:true, opacity:0.5}));
     scene.add(beam);
-    // faint satellite ring around this node — visible only while branches orbit it
-    var ringPts=[]; for(var ri=0;ri<=64;ri++){ var ra=ri/64*Math.PI*2; ringPts.push(new THREE.Vector3(Math.cos(ra)*BRANCH_R,0,Math.sin(ra)*BRANCH_R)); }
-    var branchRing=new THREE.Line(new THREE.BufferGeometry().setFromPoints(ringPts), new THREE.LineBasicMaterial({color:def.three, transparent:true, opacity:0.16}));
-    branchRing.visible=false;
-    scene.add(branchRing);
-    var parentNode= parentId ? nodes[parentId] : null;
-    if(parentNode){
-      group.position.copy(parentNode.group.position);
-      group.position.x+=Math.cos(branchAngle)*BRANCH_R; group.position.z+=Math.sin(branchAngle)*BRANCH_R;
-    } else {
-      group.position.set(Math.cos(angle)*def.radius, tilt, Math.sin(angle)*def.radius);
-    }
+    group.position.set(Math.cos(angle)*def.radius, tilt, Math.sin(angle)*def.radius);
     scene.add(group);
-    nodes[m.id]={group:group, mesh:mesh, sprite:sprite, beam:beam, branchRing:branchRing, member:m, angle:angle, radius:def.radius, tilt:tilt, phase:Math.random()*6.28, target:new THREE.Vector3(), parentId:parentId, branchAngle:branchAngle, kidCount:childCount[m.id]||0};
+    nodes[m.id]={group:group, mesh:mesh, sprite:sprite, beam:beam, member:m, angle:angle, radius:def.radius, tilt:tilt, phase:Math.random()*6.28, target:new THREE.Vector3(), parentId:parentId, kidCount:childCount[m.id]||0};
   });
   Object.keys(nodes).forEach(function(id){
     if(!seen[id]){
       scene.remove(nodes[id].group); scene.remove(nodes[id].beam);
-      if(nodes[id].branchRing) scene.remove(nodes[id].branchRing);
       delete nodes[id];
       if(state.selectedId===id){ state.selectedId=null; renderDetail(); }
     }
