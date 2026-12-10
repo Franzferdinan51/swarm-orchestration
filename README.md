@@ -76,9 +76,15 @@ Live visualization of the swarm as a tree over the dataset core.
 - `sync_loop.sh` — pushes the JSON to the serving host every 15 s;
   timeout-guarded, and only validated non-empty JSON is ever pushed (an empty
   push once blanked the feed).
-- `swarm-watch.html` — the page: Three.js dataset core, top-level agents
-  orbiting it, subagent lanes orbiting *their parent agent* with branch
-  beams; Members tab lists branches indented under their parents.
+- `swarm-watch.html` — the page: Three.js dataset core, every member on its
+  family's wide ring around the core (the original layout), with branch
+  *beams* drawn from each subagent to its parent agent; Members tab lists
+  branches indented under their parents. Node angles derive from a fixed
+  slot plus one continuous clock, so feed polls never jerk the orbits.
+- **Live discovery:** the roster is not hand-maintained. Any new lane output
+  file in the workspace becomes a member automatically — named, parented to
+  its top-level agent, status from file freshness — within ~20 s of the
+  lane starting work (12 s snapshot, 8 s sync push, 5 s page poll).
 - `emergency_stop.sh` — Juno's stop lever (runs the host-side stop script and
   verifies worker counts fall to zero).
 

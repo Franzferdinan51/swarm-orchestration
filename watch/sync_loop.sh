@@ -8,5 +8,5 @@ while true; do
   if [ -n "$payload" ] && printf '%s' "$payload" | python3 -c "import json,sys; json.load(sys.stdin)" 2>/dev/null; then
     printf '%s' "$payload" | timeout 20 ~/bin/mac-ssh 'cat > ~/swarm-watch/swarm.json.tmp && mv ~/swarm-watch/swarm.json.tmp ~/swarm-watch/swarm.json' 2>/dev/null
   fi
-  sleep 15
+  sleep 8
 done
