@@ -291,6 +291,18 @@ def build_state():
     except Exception:
         pass
 
+    # MEMBER CAP (Duckets, 2026-12-10): at most 30 members on the watch.
+    # Coordinators (anyone's parent) and live working/active members never
+    # roll off; the earliest-assembled done leaf lanes roll off first.
+    _CAP = 30
+    if len(members) > _CAP:
+        _parent_ids = {str(m["parent"]) for m in members if m.get("parent")}
+        _keep = [m for m in members if m["id"] in _parent_ids or m["status"] != "done"]
+        _done_leaves = [m for m in members if m["id"] not in _parent_ids and m["status"] == "done"]
+        _slots = max(0, _CAP - len(_keep))
+        _kept_ids = {m["id"] for m in _keep} | {m["id"] for m in _done_leaves[-_slots:]} if _slots else {m["id"] for m in _keep}
+        members = [m for m in members if m["id"] in _kept_ids]
+
     # Dataset chain from Mac renders (skip superseded intermediates)
     chain = []
     for name, rows in sorted(mac["renders"].items()):
