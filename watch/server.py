@@ -52,6 +52,7 @@ def mac_snapshot():
         "echo \"procs|$(pgrep -f 'qwen-lane/p2-prompt' | wc -l | tr -d ' ')\"; "
         "echo \"prompts|$(ls ~/qwen-lane/p2-prompt-b*.txt 2>/dev/null | wc -l | tr -d ' ')\"; "
         "echo \"codexprocs|$(pgrep -f 'codex [e]xec' | wc -l | tr -d ' ')\"; "
+        "echo \"batchlog|$(grep -E 'batch [0-9]+/[0-9]+ done' ~/qwen-lane/phase2.log 2>/dev/null | tail -1 | tr '|' '/')\"; "
         "echo ---LANEM4---; head -1 /tmp/lanem4/STATUS 2>/dev/null; "
         "echo \"logtail|$(tail -1 /tmp/lanem4/orchestrator.log 2>/dev/null | tr '|' '/')\"; "
         "echo ---DISK---; df -g ~ | tail -1 | awk '{print $4}'; "
@@ -107,6 +108,12 @@ def mac_snapshot():
                 data["qwenlane"]["codex_procs"] = int(parts[1])
             elif parts[0] == "prompts":
                 data["qwenlane"]["prompts"] = int(parts[1])
+            elif parts[0] == "batchlog" and len(parts) > 1:
+                import re as _re3
+                _bm = _re3.search(r"batch (\d+)/(\d+)", parts[1])
+                if _bm:
+                    data["qwenlane"]["batch_done"] = int(_bm.group(1))
+                    data["qwenlane"]["batch_total"] = int(_bm.group(2))
             elif len(parts) == 3:
                 data["qwenlane"][parts[0]] = {"mtime": float(parts[1]), "lines": int(parts[2])}
             continue
@@ -212,8 +219,11 @@ def build_state():
     ql = mac.get("qwenlane") or {}
     prog = ql.get("progress-phase2.jsonl")
     if prog:
-        batches = prog["lines"]
-        total_batches = ql.get("prompts") or 18
+        # The driver's own log counter is the only honest denominator —
+        # counting prompt files understated the total and read "final batch"
+        # at 54/112 (caught 2026-12-10 21:58).
+        batches = ql.get("batch_done", prog["lines"])
+        total_batches = ql.get("batch_total") or ql.get("prompts") or 18
         flags_n = (ql.get("flags-phase2.jsonl") or {}).get("lines", 0)
         live = ql.get("procs", 0) > 0 or now - prog["mtime"] < 600
         g1_status = "working" if live else ("done" if batches >= total_batches else "working")
