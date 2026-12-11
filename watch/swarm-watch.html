@@ -817,13 +817,17 @@ function codexVerdicts(data){
   return best;
 }
 function statTiles(data){
-  var total=(data.members||[]).length;
-  var done=(data.members||[]).filter(function(m){return m.status==="done";}).length;
+  var members=(data.members||[]);
+  var parentIds={};
+  members.forEach(function(m){ if(m && m.parent!=null && m.parent!=="") parentIds[String(m.parent)]=true; });
+  var leaves=members.filter(function(m){ return !parentIds[String(m.id)]; });
+  var totalLeaves=leaves.length;
+  var doneLeaves=leaves.filter(function(m){return m.status==="done";}).length;
   var tiles=[
     {k:"Current dataset rows", v:fmt(data.dataset?data.dataset.current_rows:null), s:data.dataset?esc(data.dataset.current_file||""):"", c:"#f5c542"},
     {k:"Unique flags", v:fmt(data.totals?data.totals.flags_unique:null), s:"confirmed defective rows", c:"#f87171"},
     {k:"Codex rounds done", v:fmt(codexRounds(data)), s: codexVerdicts(data)? fmt(codexVerdicts(data))+" verdicts filed · independent audit rounds" : "independent audit rounds", c:"#22d3ee"},
-    {k:"Members done", v: total? (done+" / "+total) : "—", s: total? Math.round(done/total*100)+"% of the swarm finished" : "", c:"#34d399"}
+    {k:"Members done", v: totalLeaves? (doneLeaves+" / "+totalLeaves) : "—", s: totalLeaves? Math.round(doneLeaves/totalLeaves*100)+"% of lanes finished" : "", c:"#34d399"}
   ];
   return tiles.map(function(t){
     return '<div class="stat" style="--c:'+t.c+'"><div class="k">'+t.k+'</div><div class="v mono">'+t.v+'</div><div class="s">'+t.s+'</div></div>';
