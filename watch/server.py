@@ -50,6 +50,9 @@ def mac_snapshot():
         "for f in ~/qwen-lane/progress-phase2.jsonl ~/qwen-lane/flags-phase2.jsonl; do "
         "[ -e \"$f\" ] && echo \"$(basename $f)|$(stat -f %m \"$f\")|$(wc -l < \"$f\")\"; done; "
         "echo \"procs|$(pgrep -f 'qwen-lane/p2-prompt' | wc -l | tr -d ' ')\"; "
+        "echo \"prompts|$(ls ~/qwen-lane/p2-prompt-b*.txt 2>/dev/null | wc -l | tr -d ' ')\"; "
+        "echo ---LANEM4---; head -1 /tmp/lanem4/STATUS 2>/dev/null; "
+        "echo \"logtail|$(tail -1 /tmp/lanem4/orchestrator.log 2>/dev/null | tr '|' '/')\"; "
         "echo ---DISK---; df -g ~ | tail -1 | awk '{print $4}'; "
         "echo ---STOPPED---; cat ~/swarm-watch/STOPPED 2>/dev/null || echo NO"
     )
@@ -69,7 +72,7 @@ def mac_snapshot():
             return None
     except Exception:
         return None
-    data = {"files": {}, "renders": {}, "research_log_tail": "", "stopped_at": "", "qwenlane": {}, "disk_free_gb": None}
+    data = {"files": {}, "renders": {}, "research_log_tail": "", "stopped_at": "", "qwenlane": {}, "lanem4": {}, "disk_free_gb": None}
     section = "files"
     for line in out.splitlines():
         line = line.strip()
@@ -87,10 +90,20 @@ def mac_snapshot():
             if line.isdigit():
                 data["disk_free_gb"] = int(line)
             continue
+        if line == "---LANEM4---":
+            section = "lanem4"; continue
+        if section == "lanem4":
+            if line.startswith("logtail|"):
+                data["lanem4"]["lastlog"] = line[len("logtail|"):]
+            elif line and "status" not in data["lanem4"]:
+                data["lanem4"]["status"] = line
+            continue
         if section == "qwenlane" and "|" in line:
             parts = line.split("|")
             if parts[0] == "procs":
                 data["qwenlane"]["procs"] = int(parts[1])
+            elif parts[0] == "prompts":
+                data["qwenlane"]["prompts"] = int(parts[1])
             elif len(parts) == 3:
                 data["qwenlane"][parts[0]] = {"mtime": float(parts[1]), "lines": int(parts[2])}
             continue
@@ -196,13 +209,14 @@ def build_state():
     prog = ql.get("progress-phase2.jsonl")
     if prog:
         batches = prog["lines"]
+        total_batches = ql.get("prompts") or 18
         flags_n = (ql.get("flags-phase2.jsonl") or {}).get("lines", 0)
         live = ql.get("procs", 0) > 0 or now - prog["mtime"] < 600
-        g1_status = "working" if live else ("done" if batches >= 18 else "working")
+        g1_status = "working" if live else ("done" if batches >= total_batches else "working")
         members.append(member("qwen-g1", "Qwen · grok-local 1", "qwen", "Local screening (free tier)",
-                              "Phase 2: SWE-rebench screen (18 batches)",
+                              "Phase 2: SWE-rebench screen",
                               g1_status,
-                              output=f"phase 2: {batches}/18 batches · {flags_n} flags",
+                              output=f"phase 2: {batches}/{total_batches} batches · {flags_n} flags",
                               detail="Qwen4 · grok-local", parent="qwen"))
     else:
         st, outp, _ = lane("screen-lane-qwen.jsonl", "running")
@@ -237,7 +251,6 @@ def build_state():
         ("research", "Research Agent", "HF expansion survey — growing the dataset back", "EXPANSION-RESEARCH.md"),
         ("stage2", "Stage-2 Builder", "Semantic backfill build → v4.7 candidate", "render-v4.7-minicpm5.jsonl"),
         ("lane-m3", "Muse Lanes M3", "Ember 1.1 ×3 — semantic screen of the 879 backfilled rows", "adj-lane-m3a.jsonl", "muse"),
-        ("lane-m4", "Muse Lanes M4", "Ember 1.1 — pool + expansion screens (took Qwen's queue)", "adj-lane-m4.jsonl", "muse"),
         ("lane-s1", "Lane S1", "UltraData screen (Qwen relief)", "screen-lane-s1.jsonl", "juno"),
         ("lane-s2", "Lane S2", "OpenCodeReasoning screen (Qwen relief)", "screen-lane-s2.jsonl", "juno"),
         ("lane-s3", "Lane S3", "bigcode screen (Qwen relief)", "screen-lane-s3.jsonl", "juno"),
@@ -246,10 +259,31 @@ def build_state():
         st, outp, _ = lane(fname, "")
         parent = rest[0] if rest else ("muse" if mid == "lane-g" else "juno")
         members.append(member(mid, name, "lane", "Subagent lane", task, st, output=outp, parent=parent))
+    # Lane M4 — its state lives on the Mac (/tmp/lanem4): it is only "working"
+    # while its orchestrator is actually running batches; before that it is
+    # honestly "queued" (a missing VM output file used to read as working).
+    _m4f = vm_file("adj-lane-m4.jsonl")
+    _lm4 = mac.get("lanem4") or {}
+    if _m4f["exists"]:
+        members.append(member("lane-m4", "Muse Lanes M4", "lane", "Subagent lane",
+                              "Ember 1.1 — pool + expansion screens (took Qwen's queue)", "done",
+                              output=f"{_m4f['lines']} records", parent="muse"))
+    else:
+        _m4log = _lm4.get("lastlog", "")
+        _m4stat = _lm4.get("status", "")
+        if "ALL_DONE" in _m4stat:
+            _st4, _out4 = "done", "queue complete"
+        elif "starting batch" in _m4log or ("batch" in _m4log and "done" in _m4log):
+            _st4, _out4 = "working", _m4log
+        else:
+            _st4, _out4 = "queued", (_m4log or "armed — no sessions yet")
+        members.append(member("lane-m4", "Muse Lanes M4", "lane", "Subagent lane",
+                              "Ember 1.1 — pool + expansion screens (took Qwen's queue)", _st4,
+                              output=_out4, parent="muse"))
     # Top-level harness nodes (parents of the lane families)
     def fam_status(ids):
         sts = [m["status"] for m in members if m["id"] in ids]
-        return "working" if "working" in sts else ("active" if "active" in sts else "done")
+        return "working" if "working" in sts else ("active" if ("active" in sts or "queued" in sts) else "done")
     members.append(member("qwen", "Qwen4", "qwen", "Local model · grok-local / mcode-local ACP",
                           "First-pass screening at scale (free tier)", fam_status({"qwen-acp", "qwen-g1", "qwen-g2", "qwen-g3"}),
                           detail="qwen4-35b-a3b-mlx-ad · LM Studio", parent="juno"))
