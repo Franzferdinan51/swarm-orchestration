@@ -44,7 +44,7 @@ swarm resume  my-mission              # explicit resume (nothing auto-clears)
 | `swarm lanes <mission>` | Lane control surface: pid/label, session id, status |
 | `swarm logs <mission> [lane] [-f] [-n N]` | Print (or follow) lane logs; all lanes get lane prefixes |
 | `swarm stop <mission> [--lane X]` | Mission stop (flags + recorded kills); `--lane` stops one lane only |
-| `swarm stop --all` | Stop **every** mission **and** set the global Mac flag `~/swarm-watch/STOPPED` (the Swarm Watch button's flag) |
+| `swarm stop --all` | Stop **every** mission, set the global Mac flag `~/swarm-watch/STOPPED`, **and** run the Mac kill list (`stop_swarm.sh`) — the harness families themselves die, not just lane processes |
 | `swarm resume <mission> \| --all` | Clear stop flags — explicit only; `--all` also clears the global flag |
 | `swarm restart <mission> --lane X [--fresh]` | Relaunch one lane from its mission definition; `--fresh` archives the old output first. Refuses while any STOPPED is set |
 | `swarm models [--harness X]` | Selectable models per harness (LM Studio list is live) |
@@ -170,10 +170,22 @@ recorded pids/labels**.
   mission's `state.json` — never pattern-kills, never touches anything not
   recorded.
 - `swarm stop --all` stops every mission under
-  `~/workspace/swarm-missions/` **and** writes the global flag
+  `~/workspace/swarm-missions/`, writes the global flag
   `~/swarm-watch/STOPPED` on the Mac — the same flag the Swarm Watch
-  button writes and the dataset lanes check — so watch-side workers halt
-  too.
+  button writes and the dataset lanes check — **and then runs the Mac's
+  single kill list, `~/swarm-watch/stop_swarm.sh`** (the exact script the
+  Swarm Watch button runs). That script kills the **harness families
+  themselves**, whether or not a swarm mission spawned them: every codex
+  process, the Muse CLI, grok + grok-local, mcode-local / minimax-code
+  (incl. ACP mode), ACP drivers, lane/build drivers, and the **Hermes
+  gateway** (Hermes is a co-orchestrator — a stop that leaves it alive is
+  not a stop). Matching is done on a `ps` snapshot with tree-kill (TERM,
+  second pass, KILL survivors) under hard guards: **LM Studio and its
+  loaded models, Muse.app, the Hermes desktop app and its :9119 dashboard,
+  sshd, Tailscale, Terminal, and the Swarm Watch server are never
+  touched.** `stop_swarm.sh --dry-run` prints the full match list and
+  kills nothing. Mission- and lane-scoped stops do **not** do this —
+  they stay recorded-pids-only.
 - `swarm stop <mission> --lane X` stops one lane; other lanes untouched.
 - **Gates everywhere:** `deploy` and `restart` refuse if the mission
   STOPPED (either side) or the global flag is set. Every Mac runner
@@ -189,7 +201,11 @@ recorded pids/labels**.
 ## Safety rails
 
 - stdin is closed on every codex launch (`< /dev/null`).
-- Stops kill by recorded pid/label only — no `pkill -f`, no patterns.
+- Mission/lane stops kill by recorded pid/label only — no `pkill -f`, no
+  patterns. The **global** stop is the one exception: it runs
+  `stop_swarm.sh`, which pattern-matches the harness families on a `ps`
+  snapshot (never `pgrep -f` — on this Mac that matches invisible
+  exec-time argv and produced phantom hits) with the hard guards above.
 - `deploy` never overwrites an existing non-empty output without `--force`,
   and never relaunches a running lane (use `restart`).
 - Every launch records pid/label, log, output, model, and timestamps in

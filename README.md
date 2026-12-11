@@ -55,9 +55,16 @@ Every lane works to the same contract (full text in `skill/SKILL.md`):
 
 - **Emergency stop:** a big red button on Swarm Watch (and a Juno-side lever)
   writes a `STOPPED` flag; every swarm member checks the flag before any
-  launch/respawn/retry and stands down while it exists. The stop script kills
-  swarm workers only — LM Studio, loaded models, Hermes, and dashboards are
-  lifelines and are never touched. Only Duckets clears the flag.
+  launch/respawn/retry and stands down while it exists. The stop script
+  (`watch/stop_swarm.sh` — the single kill list, also run by
+  `swarm stop --all`) kills the **harness families themselves**, not just
+  swarm lane processes: every codex process, the Muse CLI, grok +
+  grok-local, mcode-local / minimax-code incl. ACP, ACP drivers, and the
+  **Hermes gateway** (Hermes is a co-orchestrator — a stop that leaves it
+  alive is not a stop). The lifelines are never touched: LM Studio and its
+  loaded models, Muse.app, the Hermes desktop app and its :9119 dashboard,
+  sshd, Tailscale, Terminal, and the Swarm Watch server itself. Only
+  Duckets clears the flag.
 - **Watchdog:** a 30-minute census compares the live process roster against
   the authorized roster, reports anomalies only, and re-runs the stop itself
   if workers are alive >10 min after a stop flag.
@@ -95,11 +102,13 @@ stop / restart / resume / models / harnesses`. Session evidence per lane,
 an append-only event log, an anti-rogue anomaly engine (orphans, unexpected
 deaths, stalls, spawn growth, stop violations), doom-loop detection with a
 stop-the-lane default on exact repeats, per-lane stop/restart, and emergency
-stop parity with the watch (`swarm stop --all` also sets the global flag).
+stop parity with the watch (`swarm stop --all` also sets the global flag
+and runs the same `stop_swarm.sh` harness-family kill list).
 Verified by live fire on 2026-12-10 (real Qwen + Codex lanes, per-lane stop
 of a running lane, tree-kill stop fix). See `cli/README.md`.
-- `emergency_stop.sh` — Juno's stop lever (runs the host-side stop script and
-  verifies worker counts fall to zero).
+- `emergency_stop.sh` — Juno's stop lever (runs the host-side stop script,
+  kills any VM-local codex/grok processes, and verifies worker counts fall
+  to zero).
 
 ## Layout
 

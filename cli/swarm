@@ -1378,6 +1378,17 @@ def cmd_stop(args):
                     count += 1
                     print(f"⛔ mission {state['mission']} stopped")
         print(f"stopped {count} mission(s) + global flag")
+        # The global stop also runs the Mac's single kill list
+        # (~/swarm-watch/stop_swarm.sh — the same script the Swarm Watch
+        # button runs): it kills the harness FAMILIES themselves (codex,
+        # Muse CLI, grok/grok-local, mcode-local/ACP, the Hermes gateway)
+        # whether or not a mission spawned them. Mission-scoped stop above
+        # stays recorded-pids-only; the family kill is global-stop-only.
+        rc, out, err = mac('bash "$HOME/swarm-watch/stop_swarm.sh"', timeout=300)
+        for ln in out.splitlines():
+            print("  " + ln)
+        if rc != 0:
+            print(f"  ⚠ stop_swarm.sh exited {rc}: {err.strip()[:200]}")
         return
     if not args.target:
         die("swarm stop needs a mission (or --all)")
@@ -1834,7 +1845,7 @@ def main():
     p.add_argument("--watch", type=int, metavar="N", help="re-render every N seconds")
     p.set_defaults(fn=cmd_status)
 
-    p = sub.add_parser("stop", help="emergency stop: one mission, one lane, or --all (+ global flag)")
+    p = sub.add_parser("stop", help="emergency stop: one mission, one lane, or --all (+ global flag + Mac harness-family kill via stop_swarm.sh)")
     p.add_argument("target", nargs="?")
     p.add_argument("--lane", help="stop only this lane")
     p.add_argument("--all", action="store_true", help="stop every mission AND set the global Mac flag")

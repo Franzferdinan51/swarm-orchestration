@@ -60,6 +60,15 @@ Producer → independent verifier → Juno personally. For datasets: mcode-local
 - `subagent.spawn` all lanes in ONE turn so they truly run concurrently. Briefs are self-contained (the lane cannot see the conversation).
 - Lanes report by handoff; Juno folds results into the board and tells the user at real milestones only.
 
+## Emergency stop (Duckets' order, 2026-12-10 — upgraded same day)
+
+One kill list, one source of truth: **Mac `~/swarm-watch/stop_swarm.sh`**. The Swarm Watch button, Juno's lever (`~/workspace/swarm-watch/emergency_stop.sh`, which also kills VM-local codex/grok processes), and `swarm stop --all` all run it. It kills the **harness families themselves**, whether or not a swarm mission spawned them — every codex process, the Muse CLI, grok + grok-local, mcode-local / minimax-code (incl. ACP mode), ACP drivers, lane/build drivers, and the **Hermes gateway** (Hermes is a co-orchestrator; a stop that leaves it alive is not a stop) — plus bootouts of the `com.duckets.(lane|codex|swarm|minicpm)*` LaunchAgents, then raises `~/swarm-watch/STOPPED`. Mission- and lane-scoped `swarm stop` stays recorded-pids-only; the family kill is global-stop-only.
+
+- Matching is on a `ps` snapshot with tree-kill (TERM, second pass for spawn races, KILL survivors) — **never `pgrep -f`**: on the Mac, pgrep -f also matches exec-time argv strings ps never shows, which produced phantom matches (npm MCP servers "matching" grok/codex).
+- **Hard guards — never killed:** LM Studio + its engines/loaded models, Muse.app, the Hermes desktop app, the Hermes :9119 dashboard backends, sshd, Tailscale, Terminal, the Swarm Watch server, the script itself.
+- `stop_swarm.sh --dry-run` (alias `--dry`) prints the full would-kill list, kills nothing, writes no flag — the only way to test the stop without firing it.
+- STOPPED is a hard halt: every member checks it before any launch/respawn/retry. Only Duckets clears it.
+
 ## Merging flags
 
 `tools/merge_flags.py <flagfile1.jsonl> [flagfile2.jsonl ...]` — merges lane outputs, dedupes by raw-line sha256, and prints: total unique flags, per-file counts, and the cross-confirmation list (hashes flagged by ≥2 files — these are the independently verified ones). Run it before every build so the drop set is built from the merged, deduped union.
