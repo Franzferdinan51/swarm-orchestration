@@ -142,9 +142,32 @@ main{max-width:1100px;margin:0 auto;padding:14px 14px calc(var(--tabH) + max(env
 .stopnote.bad{color:#fca5a5;border-color:rgba(248,113,113,.45)}
 .stopnote.good{color:#86efac;border-color:rgba(52,211,153,.45)}
 
+/* VERDICT BANNER — slim executive verdict, directly under the header */
+.verdictwrap{max-width:1100px;margin:0 auto;padding:10px 14px 0}
+.verdict{display:flex;align-items:center;gap:9px;padding:8px 13px;border-radius:12px;border:1px solid var(--line2);background:var(--panel);font-size:13.5px;line-height:1.35}
+.verdict .vdot{width:9px;height:9px;border-radius:50%;flex:0 0 9px;background:currentColor;box-shadow:0 0 10px currentColor}
+.verdict .vstatus{font-size:10px;letter-spacing:.14em;font-weight:700;text-transform:uppercase;flex:0 0 auto;color:var(--muted)}
+.verdict .vhead{font-weight:700;color:var(--text);min-width:0}
+.verdict.blocked{background:rgba(248,113,113,.13);border-color:rgba(248,113,113,.45)}
+.verdict.blocked .vdot,.verdict.blocked .vstatus{color:var(--red)}
+.verdict.attention{background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.45)}
+.verdict.attention .vdot,.verdict.attention .vstatus{color:var(--amber)}
+.verdict.active{background:rgba(52,211,153,.11);border-color:rgba(52,211,153,.42)}
+.verdict.active .vdot,.verdict.active .vstatus{color:var(--green)}
+@media(max-width:430px){.verdict{font-size:12.5px;padding:7px 11px;gap:7px}}
+
+/* BRIEFING — executive insight cards */
+.insights{display:grid;gap:10px}
+.insight{border:1px solid var(--line);border-radius:16px;background:linear-gradient(180deg,var(--panel2),var(--panel));padding:14px 15px;position:relative;overflow:hidden}
+.insight:before{content:"";position:absolute;inset:0 0 auto 0;height:2px;background:var(--ic,#334155);box-shadow:0 0 16px var(--ic,#334155)}
+.lchip{display:inline-flex;align-items:center;font-size:10px;letter-spacing:.13em;font-weight:800;padding:5px 9px;border-radius:999px;border:1px solid;text-transform:uppercase;white-space:nowrap}
+.insight .ititle{font-size:15.5px;font-weight:800;line-height:1.35;margin-top:9px}
+.insight .idetail{font-size:13.5px;line-height:1.55;color:#dbe4ff;margin-top:5px}
+.insight .iaction{font-size:13.5px;line-height:1.5;font-weight:700;color:var(--gold);margin-top:9px}
+
 /* TAB BAR */
 nav.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:40;background:rgba(7,10,18,.94);backdrop-filter:blur(16px);border-top:1px solid var(--line);padding:8px 10px calc(8px + max(env(safe-area-inset-bottom,0px), var(--bottom-padding,0px)))}
-.tabinner{max-width:560px;margin:0 auto;display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}
+.tabinner{max-width:560px;margin:0 auto;display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:6px}
 .tabbtn{border:1px solid transparent;background:transparent;color:var(--muted);border-radius:14px;padding:7px 4px 6px;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:11px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;min-height:52px}
 .tabbtn svg{width:22px;height:22px}
 .tabbtn.on{color:var(--text);background:var(--panel2);border-color:var(--line2)}
@@ -168,6 +191,10 @@ nav.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:40;background:rgba(7,1
     </div>
   </div>
 </header>
+
+<div class="verdictwrap">
+  <div class="verdict" id="verdictBanner" style="display:none" role="status"><span class="vdot" aria-hidden="true"></span><span class="vstatus" id="verdictStatus"></span><span class="vhead" id="verdictHeadline"></span></div>
+</div>
 
 <main>
   <!-- TAB 1 : 3D -->
@@ -217,6 +244,13 @@ nav.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:40;background:rgba(7,1
     <div id="eventsEl"></div>
     <div class="empty" id="eventsEmpty">No events yet — waiting for the swarm feed.</div>
   </section>
+
+  <!-- TAB 4 : BRIEFING -->
+  <section class="panel" id="panel-briefing">
+    <div class="label"><span style="text-transform:none;letter-spacing:.02em;font-size:13px;color:var(--text)">What the CEO needs to know</span><span>from the latest feed</span></div>
+    <div class="insights" id="briefingList"></div>
+    <div class="empty" id="briefingEmpty">No insights right now — the feed hasn't published a briefing yet.</div>
+  </section>
 </main>
 
 <div class="stopbar">
@@ -237,6 +271,10 @@ nav.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:40;background:rgba(7,1
     <button class="tabbtn" data-tab="activity" aria-label="Activity">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19V10M10 19V5M16 19v-8M22 19H2" stroke-linecap="round"/></svg>
       Activity
+    </button>
+    <button class="tabbtn" data-tab="briefing" aria-label="Briefing">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="4.5" width="14" height="16.5" rx="2"/><path d="M9 4.8V3h6v1.8"/><path d="M12 9.6l.95 2.05 2.05.95-2.05.95L12 15.6l-.95-2.05L9 12.6l2.05-.95z" fill="currentColor" stroke="none"/></svg>
+      Briefing
     </button>
   </div>
 </nav>
@@ -351,11 +389,14 @@ var state = { data:null, ok:false, lastAttempt:null, lastOk:null, selectedId:nul
 
 /* ---------- tabs ---------- */
 var tabBtns = Array.prototype.slice.call(document.querySelectorAll(".tabbtn"));
+var currentTab = "3d";
 function showTab(name){
+  currentTab = name;
   tabBtns.forEach(function(b){ b.classList.toggle("on", b.getAttribute("data-tab")===name); });
-  ["3d","members","activity"].forEach(function(t){
+  ["3d","members","activity","briefing"].forEach(function(t){
     document.getElementById("panel-"+t).classList.toggle("active", t===name);
   });
+  updateVerdictVisibility();
   if(name==="3d"){ resize3D(); }
   window.scrollTo({top:0, behavior:"smooth"});
 }
@@ -767,15 +808,70 @@ function statTiles(data){
     return '<div class="stat" style="--c:'+t.c+'"><div class="k">'+t.k+'</div><div class="v mono">'+t.v+'</div><div class="s">'+t.s+'</div></div>';
   }).join("");
 }
+/* ---------- executive briefing: verdict banner + insight cards ---------- */
+var VERDICT_LABEL = {blocked:"Blocked", attention:"Attention", active:"Active"};
+function verdictOf(data){
+  var v = data && data.verdict;
+  if(!v || typeof v!=="object") return null;
+  var status = String(v.status||"").toLowerCase();
+  var headline = String(v.headline||"").trim();
+  if(!headline || !VERDICT_LABEL[status]) return null;
+  return {status:status, headline:headline};
+}
+function updateVerdictVisibility(){
+  var b=document.getElementById("verdictBanner");
+  if(!b) return;
+  b.style.display = (currentTab==="3d" && verdictOf(state.data)) ? "flex" : "none";
+}
+function renderVerdict(data){
+  var b=document.getElementById("verdictBanner");
+  var v=verdictOf(data);
+  if(v){
+    b.className="verdict "+v.status;
+    document.getElementById("verdictStatus").textContent=VERDICT_LABEL[v.status];
+    document.getElementById("verdictHeadline").textContent=v.headline;
+  }
+  updateVerdictVisibility();
+}
+var INSIGHT_ORDER = {blocked:0, decision:1, risk:2, progress:3, info:4};
+var INSIGHT_LABEL = {blocked:"Blocked", decision:"Your call", risk:"Risk", progress:"Progress", info:"Note"};
+var INSIGHT_COLOR = {blocked:"#f87171", decision:"#fbbf24", risk:"#fb923c", progress:"#34d399", info:"#7aa2f7"};
+function renderBriefing(data){
+  var list=document.getElementById("briefingList");
+  var empty=document.getElementById("briefingEmpty");
+  var raw = (data && Array.isArray(data.insights)) ? data.insights.filter(function(x){ return x && typeof x==="object"; }) : [];
+  var sorted = raw.map(function(x,i){ return {x:x, i:i}; }).sort(function(a,b){
+    var la = INSIGHT_ORDER[String(a.x.level||"").toLowerCase()], lb = INSIGHT_ORDER[String(b.x.level||"").toLowerCase()];
+    la = (la==null?5:la); lb = (lb==null?5:lb);
+    return la!==lb ? la-lb : a.i-b.i;
+  }).map(function(w){ return w.x; });
+  empty.style.display = sorted.length ? "none" : "block";
+  list.innerHTML = sorted.map(function(x){
+    var level = String(x.level||"").toLowerCase();
+    if(!(level in INSIGHT_ORDER)) level="info";
+    var col = INSIGHT_COLOR[level];
+    var action = (x.action==null ? "" : String(x.action).trim());
+    return '<div class="insight" style="--ic:'+col+'">'+
+      '<span class="lchip" style="color:'+col+';border-color:'+col+'66;background:'+col+'14">'+esc(INSIGHT_LABEL[level])+'</span>'+
+      '<div class="ititle">'+esc(x.title||"")+'</div>'+
+      (x.detail?'<div class="idetail">'+esc(x.detail)+'</div>':"")+
+      (action?'<div class="iaction">→ '+esc(action)+'</div>':"")+
+      '</div>';
+  }).join("");
+}
 function renderAll(){
   var data=state.data;
   var waiting=document.getElementById("waiting3d");
   if(!data){
     waiting.style.display="block";
     document.getElementById("quickStats").style.display="none";
+    renderVerdict(null);
+    renderBriefing(null);
     return;
   }
   waiting.style.display="none";
+  renderVerdict(data);
+  renderBriefing(data);
   // header + core
   if(data.dataset){
     document.getElementById("coreFile").textContent=data.dataset.current_file||"Dataset";

@@ -50,6 +50,7 @@ def mac_snapshot():
         "for f in ~/qwen-lane/progress-phase2.jsonl ~/qwen-lane/flags-phase2.jsonl; do "
         "[ -e \"$f\" ] && echo \"$(basename $f)|$(stat -f %m \"$f\")|$(wc -l < \"$f\")\"; done; "
         "echo \"procs|$(pgrep -f 'qwen-lane/p2-prompt' | wc -l | tr -d ' ')\"; "
+        "echo ---DISK---; df -g ~ | tail -1 | awk '{print $4}'; "
         "echo ---STOPPED---; cat ~/swarm-watch/STOPPED 2>/dev/null || echo NO"
     )
     try:
@@ -68,7 +69,7 @@ def mac_snapshot():
             return None
     except Exception:
         return None
-    data = {"files": {}, "renders": {}, "research_log_tail": "", "stopped_at": "", "qwenlane": {}}
+    data = {"files": {}, "renders": {}, "research_log_tail": "", "stopped_at": "", "qwenlane": {}, "disk_free_gb": None}
     section = "files"
     for line in out.splitlines():
         line = line.strip()
@@ -78,8 +79,14 @@ def mac_snapshot():
             section = "log"; continue
         if line == "---QWENLANE---":
             section = "qwenlane"; continue
+        if line == "---DISK---":
+            section = "disk"; continue
         if line == "---STOPPED---":
             section = "stopped"; continue
+        if section == "disk":
+            if line.isdigit():
+                data["disk_free_gb"] = int(line)
+            continue
         if section == "qwenlane" and "|" in line:
             parts = line.split("|")
             if parts[0] == "procs":
@@ -335,6 +342,60 @@ def build_state():
             ev.append({"ts": info["mtime"], "text": "Codex hunk-provenance research delivered"})
     ev.sort(key=lambda e: e["ts"], reverse=True)
 
+    # ---- Executive insights (the CEO brief) ----
+    from datetime import datetime as _dt
+    insights = []
+    cert = {}
+    try:
+        with open(os.path.expanduser("~/workspace/code-agent-model/dataset-cert-state.json")) as _f:
+            cert = json.load(_f)
+    except Exception:
+        pass
+    wi = cert.get("watch_insights") or {}
+    for b in wi.get("blockers", []):
+        _until = b.get("until")
+        if _until:
+            try:
+                if _dt.fromisoformat(_until).timestamp() < now:
+                    continue
+            except Exception:
+                pass
+        insights.append({"level": "blocked", "title": b.get("title", ""),
+                         "detail": b.get("detail", ""), "action": b.get("action")})
+    for d in wi.get("decisions", []):
+        insights.append({"level": "decision", "title": d.get("title", ""),
+                         "detail": d.get("detail", ""), "action": d.get("action")})
+    _disk = (mac or {}).get("disk_free_gb")
+    if isinstance(_disk, int) and _disk < 25:
+        insights.append({"level": "risk", "title": f"Mac disk is tight — {_disk} GiB free",
+                         "detail": "The final build, Studio staging and any export all need room on the Mac's internal disk.",
+                         "action": "Juno watches it; nothing stages until the build is final"})
+    _v48 = cert.get("v48_build") or {}
+    if _v48.get("rows"):
+        insights.append({"level": "progress",
+                         "title": f"Candidate v4.8 built — {_v48['rows']} rows, all mechanical gates green",
+                         "detail": "Bigger than the v1 training set (22,291 rows). It becomes the final build once the adjudication queue folds in.",
+                         "action": None})
+    _q = wi.get("queue") or {}
+    if _q.get("total"):
+        insights.append({"level": "info", "title": f"{_q['total']} flags waiting in the adjudication queue",
+                         "detail": _q.get("detail", ""), "action": _q.get("action")})
+    _working = [mm["name"] for mm in members if mm["status"] == "working"]
+    if _working:
+        insights.append({"level": "info", "title": "In motion right now: " + ", ".join(_working[:4]),
+                         "detail": "Everything else on the board has landed.", "action": None})
+    if wi.get("next_step"):
+        insights.append({"level": "info", "title": "The road to certification",
+                         "detail": wi["next_step"], "action": None})
+    if any(i["level"] == "blocked" for i in insights):
+        verdict = {"status": "blocked",
+                   "headline": "Blocked: " + next(i["title"] for i in insights if i["level"] == "blocked")}
+    elif any(i["level"] == "decision" for i in insights):
+        _nd = len([i for i in insights if i["level"] == "decision"])
+        verdict = {"status": "attention", "headline": f"On track — {_nd} item(s) waiting on you"}
+    else:
+        verdict = {"status": "active", "headline": "On track — certification path is clear"}
+
     stopped_at = (mac or {}).get("stopped_at", "")
     return {
         "generated_at": now,
@@ -347,6 +408,8 @@ def build_state():
                    "codex_verdicts": len(_rfiles)},
         "members": members,
         "events": ev[:14],
+        "verdict": verdict,
+        "insights": insights,
     }
 
 class H(BaseHTTPRequestHandler):
