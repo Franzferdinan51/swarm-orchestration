@@ -396,6 +396,41 @@ def build_state():
     else:
         verdict = {"status": "active", "headline": "On track — certification path is clear"}
 
+    # ---- Log stream (merged: lane landings + verdicts + CLI mission events) ----
+    import glob as _glob
+    log, _seen_text = [], set()
+
+    def _log(ts, level, text):
+        text = (text or "")[:200]
+        if text and text not in _seen_text:
+            _seen_text.add(text)
+            log.append({"ts": ts, "level": level, "text": text})
+
+    for _e in ev:
+        _log(_e["ts"], "ok", _e["text"])
+    for _p in sorted(_glob.glob(os.path.expanduser("~/workspace/code-agent-model/*.jsonl"))):
+        _b = os.path.basename(_p)
+        if _b.startswith(("screen-lane-", "adj-lane-", "classd-lane-")) or _b in ("merged-flags-v44.jsonl", "backfill-pool.jsonl"):
+            _s = vm_file(_b)
+            if _s["exists"]:
+                _log(_s["mtime"], "info", f"{_b} — {_s['lines']} records on disk")
+    for _ep in sorted(_glob.glob(os.path.expanduser("~/workspace/swarm-missions/*/events.jsonl"))):
+        try:
+            _lines = open(_ep).read().splitlines()[-80:]
+        except Exception:
+            continue
+        for _ln in _lines:
+            try:
+                _r = json.loads(_ln)
+                _ts = _dt.fromisoformat(_r["ts"]).timestamp()
+            except Exception:
+                continue
+            _ev = _r.get("event", "")
+            _lvl = "alert" if _ev == "alert" else ("warn" if _ev in ("stop", "refusal") else "info")
+            _log(_ts, _lvl, f"[{_r.get('mission', '?')}] {_r.get('lane') or ''} {_ev}: {_r.get('detail', '')}".strip())
+    log.sort(key=lambda e: e["ts"], reverse=True)
+    log = log[:120]
+
     stopped_at = (mac or {}).get("stopped_at", "")
     return {
         "generated_at": now,
@@ -410,6 +445,7 @@ def build_state():
         "events": ev[:14],
         "verdict": verdict,
         "insights": insights,
+        "log": log,
     }
 
 class H(BaseHTTPRequestHandler):
