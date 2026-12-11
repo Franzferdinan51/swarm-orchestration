@@ -412,6 +412,17 @@ def build_state():
         "screen-lane-qwen4.jsonl": "Qwen (grok-local 3) screen landed",
         "adj-lane-m1.jsonl": "Muse M1 adjudication landed",
         "adj-lane-m2.jsonl": "Muse M2 adjudication landed",
+        "screen-lane-s1.jsonl": "Lane S1 landed — UltraData screen (5 flags)",
+        "screen-lane-s2.jsonl": "Lane S2 landed — OpenCodeReasoning screen (59 flags, 9 overrun-risk)",
+        "screen-lane-s3.jsonl": "Lane S3 landed — bigcode screen (15 flags)",
+        "adj-lane-q1.jsonl": "Adjudication Q1 landed — S1/S2/S3 flags verified",
+        "adj-lane-q2.jsonl": "Adjudication Q2 landed — ACP hermes flags verified",
+        "adj-lane-q3.jsonl": "Adjudication Q3 landed — Q4 flags + round-22 pair verified",
+        "adj-lane-q4.jsonl": "Adjudication Q4 landed — bigcode sample verified (mass-confirm)",
+        "adj-lane-x1.jsonl": "Adjudication X1 landed — Codex lane A flags: all 16 refuted",
+        "adj-lane-x2.jsonl": "Adjudication X2 landed — Codex lane B flags: 36 confirmed by execution",
+        "adj-lane-x3.jsonl": "Adjudication X3 landed — Codex lane C flags: 6 confirmed",
+        "adj-lane-m4.jsonl": "M4 harvest landed — 1,258 Muse verdicts (cross-check evidence)",
     }
     for fname, label in labels.items():
         s = vm_file(fname)
@@ -465,7 +476,7 @@ def build_state():
     if _v48.get("rows"):
         insights.append({"level": "progress",
                          "title": f"Candidate v4.8 built — {_v48['rows']} rows, all mechanical gates green",
-                         "detail": "Bigger than the v1 training set (22,291 rows). It becomes the final build once the adjudication queue folds in.",
+                         "detail": "Bigger than the v1 training set (22,291 rows). The 386-flag queue already folded in on the dry run (23,040 rows, gates green); the real build adds the last two flag sets — g1's and the M4 cross-check.",
                          "action": None})
     _q = wi.get("queue") or {}
     if _q.get("total"):
@@ -500,12 +511,9 @@ def build_state():
 
     for _e in ev:
         _log(_e["ts"], "ok", _e["text"])
-    for _p in sorted(_glob.glob(os.path.expanduser("~/workspace/code-agent-model/*.jsonl"))):
-        _b = os.path.basename(_p)
-        if _b.startswith(("screen-lane-", "adj-lane-", "classd-lane-")) or _b in ("merged-flags-v44.jsonl", "backfill-pool.jsonl"):
-            _s = vm_file(_b)
-            if _s["exists"]:
-                _log(_s["mtime"], "info", f"{_b} — {_s['lines']} records on disk")
+    # (Removed 2026-12-10 21:2x: the per-file "N records on disk" entries —
+    # they were a file listing wearing a timeline's clothes, and their counts
+    # were mid-sync snapshots that contradicted the lanes' real tallies.)
     for _ep in sorted(_glob.glob(os.path.expanduser("~/workspace/swarm-missions/*/events.jsonl"))):
         try:
             _lines = open(_ep).read().splitlines()[-80:]
@@ -517,6 +525,8 @@ def build_state():
                 _ts = _dt.fromisoformat(_r["ts"]).timestamp()
             except Exception:
                 continue
+            if "test" in str(_r.get("mission", "")).lower():
+                continue  # live-fire-test was a throwaway drill; its orphan alert named a production lane
             _ev = _r.get("event", "")
             _lvl = "alert" if _ev == "alert" else ("warn" if _ev in ("stop", "refusal") else "info")
             _log(_ts, _lvl, f"[{_r.get('mission', '?')}] {_r.get('lane') or ''} {_ev}: {_r.get('detail', '')}".strip())
