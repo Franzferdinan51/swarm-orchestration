@@ -325,6 +325,32 @@ def build_state():
     except Exception:
         pass
 
+    # LEAF REGISTRY (2026-12-10, the frozen-tile fix): the done counter must
+    # never churn when the display cap rolls lanes off or activity-based
+    # members vanish. Every leaf lane ever seen is registered persistently;
+    # once done, always counted done. Totals come from the registry, not
+    # from the (capped, volatile) members list.
+    _leaf_done = 0
+    _leaf_total = 0
+    try:
+        _reg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leaf_registry.json")
+        _reg = {}
+        if os.path.exists(_reg_path):
+            with open(_reg_path) as _rf:
+                _reg = json.load(_rf)
+        _pids_now = {str(m["parent"]) for m in members if m.get("parent")}
+        for _m in members:
+            if _m["id"] in _pids_now:
+                continue
+            _prev = _reg.get(_m["id"], {})
+            _reg[_m["id"]] = {"done": bool(_prev.get("done")) or _m["status"] == "done"}
+        with open(_reg_path, "w") as _wf:
+            json.dump(_reg, _wf)
+        _leaf_total = len(_reg)
+        _leaf_done = sum(1 for _v in _reg.values() if _v.get("done"))
+    except Exception:
+        pass
+
     # MEMBER CAP (Duckets, 2026-12-10): at most 30 members on the watch.
     # Coordinators (anyone's parent) and live working/active members never
     # roll off; the earliest-assembled done leaf lanes roll off first.
@@ -399,6 +425,8 @@ def build_state():
         pass
     wi = cert.get("watch_insights") or {}
     for b in wi.get("blockers", []):
+        if isinstance(b, str):
+            b = {"title": b, "detail": "", "action": None}
         _until = b.get("until")
         if _until:
             try:
@@ -409,6 +437,8 @@ def build_state():
         insights.append({"level": "blocked", "title": b.get("title", ""),
                          "detail": b.get("detail", ""), "action": b.get("action")})
     for d in wi.get("decisions", []):
+        if isinstance(d, str):
+            d = {"title": d, "detail": "", "action": None}
         insights.append({"level": "decision", "title": d.get("title", ""),
                          "detail": d.get("detail", ""), "action": d.get("action")})
     _disk = (mac or {}).get("disk_free_gb")
@@ -483,7 +513,8 @@ def build_state():
         "stopped": bool(stopped_at),
         "stopped_at": stopped_at,
         "dataset": {"current_file": current["file"], "current_rows": current["rows"], "chain": chain},
-        "totals": {"flags_unique": merged["lines"] or 0, "flags_by_class": by_class,
+        "totals": {"leaf_done": _leaf_done, "leaf_total": _leaf_total,
+                   "flags_unique": merged["lines"] or 0, "flags_by_class": by_class,
                    "codex_rounds": len(_rnums), "codex_rounds_done": len(_rnums),
                    "codex_latest_round": max(_rnums) if _rnums else 0,
                    "codex_verdicts": len(_rfiles)},

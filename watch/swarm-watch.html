@@ -821,8 +821,8 @@ function statTiles(data){
   var parentIds={};
   members.forEach(function(m){ if(m && m.parent!=null && m.parent!=="") parentIds[String(m.parent)]=true; });
   var leaves=members.filter(function(m){ return !parentIds[String(m.id)]; });
-  var totalLeaves=leaves.length;
-  var doneLeaves=leaves.filter(function(m){return m.status==="done";}).length;
+  var totalLeaves=(data.totals&&data.totals.leaf_total)?data.totals.leaf_total:leaves.length;
+  var doneLeaves=(data.totals&&data.totals.leaf_total)?(data.totals.leaf_done||0):leaves.filter(function(m){return m.status==="done";}).length;
   var tiles=[
     {k:"Current dataset rows", v:fmt(data.dataset?data.dataset.current_rows:null), s:data.dataset?esc(data.dataset.current_file||""):"", c:"#f5c542"},
     {k:"Unique flags", v:fmt(data.totals?data.totals.flags_unique:null), s:"confirmed defective rows", c:"#f87171"},
