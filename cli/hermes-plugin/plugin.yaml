@@ -1,0 +1,50 @@
+name: swarm
+version: 1.0.0
+description: >-
+  Swarm deployment for Hermes: Hermes as a co-orchestrator of the
+  swarm CLI. Plan, deploy, monitor, stop and restart multi-lane
+  missions across Qwen (grok-local), Codex, Muse CLI and
+  mcode-local/ACP lanes, with per-lane model selection,
+  session-evidence status, doom-loop detection, and the emergency
+  stop shared with Swarm Watch. Mission lanes with harness `hermes`
+  are emitted to hermes-manifest.json for Hermes itself to work,
+  exactly as `juno` lanes are emitted for Juno. Every tool shells
+  out to the swarm CLI installed at ~/swarm-cli/swarm with
+  SWARM_TRANSPORT=local (the CLI runs on this Mac; its Mac commands
+  execute directly, no SSH) — no swarm logic is reimplemented here.
+author: Franzferdinan51
+license: MIT
+homepage: https://github.com/Franzferdinan51/swarm-orchestration
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=0.22.2"
+tags: [swarm, orchestration, multi-agent, codex, qwen, acp]
+provides_tools:
+  - swarm_harnesses
+  - swarm_models
+  - swarm_plan
+  - swarm_deploy
+  - swarm_status
+  - swarm_watch_snapshot
+  - swarm_logs
+  - swarm_stop
+  - swarm_restart
+  - swarm_resume
+provides_hooks: []
+requires_env: []
+optional_env:
+  - name: SWARM_CLI_PATH
+    description: "Path to the swarm CLI executable (default: ~/swarm-cli/swarm, or swarm_cli in the plugin's local_config.json; Hermes plugin settings win over both)."
+    prompt: "swarm CLI path"
+  - name: SWARM_TIMEOUT
+    description: "Per-call timeout in seconds for swarm CLI calls (default: per-tool, 150-900s; deploys and restarts get the longest). A timeout reports an error but the CLI may still be working — check swarm_status before concluding anything."
+    prompt: "swarm CLI timeout (seconds)"
+config_schema:
+  swarm_cli:
+    type: string
+    required: false
+    description: "Path to the swarm CLI executable. Read via ctx.get_config and takes precedence over SWARM_CLI_PATH and local_config.json."
+  swarm_timeout:
+    type: string
+    required: false
+    description: "Per-call timeout in seconds for swarm CLI calls. Read via ctx.get_config and takes precedence over SWARM_TIMEOUT and local_config.json."

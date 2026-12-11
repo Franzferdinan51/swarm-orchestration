@@ -10,7 +10,10 @@ first-class emergency stop shared with Swarm Watch.
 Control plane lives on this VM (~/workspace/swarm-missions/<mission>/:
 mission.yaml, state.json, events.jsonl, STOPPED). Execution happens on the
 Mac (~/swarm-missions/<mission>/ on the Mac: briefs/, logs/, outputs/),
-reached through ~/bin/mac-ssh. See README.md for the full manual.
+reached through ~/bin/mac-ssh. With SWARM_TRANSPORT=local the CLI itself
+runs on the Mac (that's how Hermes drives it, via the swarm plugin):
+mac() scripts execute directly and Mac paths are used as-is.
+See README.md for the full manual.
 """
 import argparse
 import base64
@@ -37,7 +40,7 @@ MAC_MISSIONS = "swarm-missions"  # under MAC_HOME
 GLOBAL_STOP_MAC = "swarm-watch/STOPPED"  # under MAC_HOME — the Swarm Watch flag
 DRIVER_SRC = Path(__file__).resolve().parent / "drivers" / "acp_driver.mjs"
 
-HARNESSES = ("qwen", "codex", "muse", "acp", "juno")
+HARNESSES = ("qwen", "codex", "muse", "acp", "juno", "hermes")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
@@ -65,13 +68,28 @@ def die(msg, code=2):
     sys.exit(code)
 
 
+def transport():
+    """'ssh' (default: control plane on the VM, the Mac reached through
+    ~/bin/mac-ssh) or 'local' (the CLI itself runs on the Mac — Hermes'
+    mode: mac() scripts execute via /bin/bash -c, Mac paths used as-is)."""
+    t = os.environ.get("SWARM_TRANSPORT", "ssh").strip().lower()
+    return t if t in ("ssh", "local") else "ssh"
+
+
+def mac_argv(script):
+    if transport() == "local":
+        return ["/bin/bash", "-c", script]
+    return [MAC_SSH, script]
+
+
 def mac(script, timeout=120, check=False):
-    """Run a shell script string on the Mac via the mac-ssh wrapper."""
+    """Run a shell script string on the Mac — via the mac-ssh wrapper, or
+    directly with /bin/bash -c when SWARM_TRANSPORT=local."""
     try:
-        p = subprocess.run([MAC_SSH, script], capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(mac_argv(script), capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         if check:
-            die(f"mac-ssh timed out after {timeout}s")
+            die(f"mac command timed out after {timeout}s")
         return 124, "", "timeout"
     if check and p.returncode != 0:
         die(f"mac command failed ({p.returncode}): {p.stderr.strip()[:400]}")
@@ -637,7 +655,7 @@ def cmd_deploy(args):
     outmap = output_status_map(m)
     only = set(args.only.split(",")) if args.only else None
     uid = None
-    launch, waiting, skipped, juno_todo = [], [], [], []
+    launch, waiting, skipped, manifest_todo = [], [], [], []
     for wave in waves_of(m):
         for lname in wave:
             lane = next(l for l in m["lanes"] if l["name"] == lname)
@@ -658,8 +676,8 @@ def cmd_deploy(args):
                 if rec.get("status") in ("pending", None):
                     rec["status"] = "waiting_deps"
                 continue
-            if lane["harness"] == "juno":
-                juno_todo.append(lane)
+            if lane["harness"] in ("juno", "hermes"):
+                manifest_todo.append(lane)
             else:
                 launch.append(lane)
     if args.dry_run:
@@ -668,8 +686,8 @@ def cmd_deploy(args):
             mdl = lane["model"] or "(harness default)"
             print(f"  WOULD LAUNCH {lane['name']} [{lane['harness']} · {mdl}] "
                   f"brief {len(lane['brief'])} chars sha256:{lane['brief_sha256'][:12]} → {lane['output']}")
-        for lane in juno_todo:
-            print(f"  JUNO LANE   {lane['name']} → juno-manifest.json")
+        for lane in manifest_todo:
+            print(f"  ORCH LANE   {lane['name']} [{lane['harness']}] → {lane['harness']}-manifest.json")
         for lname, why in waiting:
             print(f"  WAITING     {lname} — {why}")
         for lname, why in skipped:
@@ -717,21 +735,26 @@ def cmd_deploy(args):
         event(ws, m["mission"], name, "launch",
               f"{lane['harness']} model={lane['model'] or 'default'} {kind}={val}")
         print(f"  ▶ {name} [{lane['harness']} · {lane['model'] or 'default model'}] {kind} {val}")
-    if juno_todo:
+    for harness in ("juno", "hermes"):
+        todo = [l for l in manifest_todo if l["harness"] == harness]
+        if not todo:
+            continue
         manifest = {"mission": m["mission"], "generated_at": now_iso(),
                     "lanes": [{"name": l["name"], "model": l["model"], "task": l["brief"],
                                "output": str(ws / l["output"]), "depends_on": l["depends_on"]}
-                              for l in juno_todo]}
-        (ws / "juno-manifest.json").write_text(json.dumps(manifest, indent=2))
-        for l in juno_todo:
+                              for l in todo]}
+        (ws / f"{harness}-manifest.json").write_text(json.dumps(manifest, indent=2))
+        for l in todo:
             rec = state["lanes"][l["name"]]
-            rec["status"] = "juno_pending"
+            rec["status"] = f"{harness}_pending"
             rec["output_vm"] = str(ws / l["output"])
-            event(ws, m["mission"], l["name"], "juno_manifest", "written to juno-manifest.json")
-        print("\n  JUNO LANES — Juno, these are yours to spawn:")
-        for l in juno_todo:
+            event(ws, m["mission"], l["name"], f"{harness}_manifest",
+                  f"written to {harness}-manifest.json")
+        who = "Juno" if harness == "juno" else "Hermes"
+        print(f"\n  {harness.upper()} LANES — {who}, these are yours to spawn:")
+        for l in todo:
             print(f"    ◆ {l['name']} [{l['model'] or 'default model'}] → {ws / l['output']}")
-        print(f"    (full briefs in {ws}/juno-manifest.json)")
+        print(f"    (full briefs in {ws}/{harness}-manifest.json)")
     for lname, why in waiting:
         print(f"  ⏳ {lname} — {why}")
     for lname, why in skipped:
@@ -893,16 +916,17 @@ def refresh_mission(ws, state, procs, label_pids, m=None, run_anomalies=True):
             rec["verified"] = True
         if tails.get(name, "").strip():
             rec["log_last"] = tails[name].rstrip().splitlines()[-1][:140]
-        if rec.get("harness") == "juno":
+        if rec.get("harness") in ("juno", "hermes"):
             vout = Path(rec.get("output_vm") or (ws / (rec.get("output") or "")))
             if vout.exists():
                 data = vout.read_bytes()
                 rec["bytes"] = len(data)
                 rec["lines"] = data.count(b"\n")
-                if rec["status"] in ("juno_pending", "pending", "running"):
+                if rec["status"] in ("juno_pending", "hermes_pending", "pending", "running"):
                     rec["status"] = "done"
                     rec["ended_at"] = now_iso()
-                    event(ws, state["mission"], name, "complete", "juno lane output present")
+                    event(ws, state["mission"], name, "complete",
+                          f"{rec.get('harness')} lane output present")
             continue
         if st is None:
             continue
@@ -1149,7 +1173,8 @@ def anomaly_engine(ws, state, procs, label_pids, m, tails, otails, mission_stopp
 # ---------------------------------------------------------------- status ----
 
 STATUS_ICON = {"running": "▶", "done": "✓", "failed": "✗", "stopped": "■",
-               "waiting_deps": "⏳", "pending": "○", "juno_pending": "◆"}
+               "waiting_deps": "⏳", "pending": "○", "juno_pending": "◆",
+               "hermes_pending": "◆"}
 
 
 def load_mission_for_ws(ws):
@@ -1180,10 +1205,13 @@ def status_members(state):
             kind, parent = "qwen", "qwen"
         elif harness == "acp":
             kind, parent = ("qwen", "qwen") if "qwen" in model.lower() else ("lane", "juno")
+        elif harness == "hermes":
+            kind, parent = "lane", "hermes"
         else:
             kind, parent = "lane", "juno"
         smap = {"running": "working", "done": "done", "failed": "failed", "stopped": "stopped",
-                "waiting_deps": "active", "pending": "active", "juno_pending": "active"}
+                "waiting_deps": "active", "pending": "active", "juno_pending": "active",
+                "hermes_pending": "active"}
         sess = (rec.get("session_ids") or [None])[0]
         detail = f"{harness} · {model or 'default model'} · " + (
             f"session {sess}" if sess else "UNVERIFIED")
@@ -1218,8 +1246,9 @@ def render_status(state, alerts, prev_lines=None):
         elif rec.get("pid"):
             handle = f" pid {rec['pid']}"
         sess = (rec.get("session_ids") or [None])[0]
-        sess_s = f"session {sess}" if sess else ("session — (juno)" if rec.get("harness") == "juno"
-                                                 else "⚠ UNVERIFIED (no session artifact)")
+        sess_s = f"session {sess}" if sess else (
+            f"session — ({rec.get('harness')})" if rec.get("harness") in ("juno", "hermes")
+            else "⚠ UNVERIFIED (no session artifact)")
         delta = ""
         if prev_lines is not None and name in prev_lines:
             d = rec.get("lines", 0) - prev_lines[name]
@@ -1412,8 +1441,9 @@ def cmd_restart(args):
     lane = next((l for l in m["lanes"] if l["name"] == args.lane), None)
     if lane is None:
         die(f"lane {args.lane} not in mission {m['mission']}")
-    if lane["harness"] == "juno":
-        die("juno lanes are Juno's to spawn — see juno-manifest.json (restart not applicable)")
+    if lane["harness"] in ("juno", "hermes"):
+        die(f"{lane['harness']} lanes are the orchestrator's to spawn — "
+            f"see {lane['harness']}-manifest.json (restart not applicable)")
     rec = lane_rec(state, args.lane)
     if rec.get("status") == "running":
         kill_lane_remote(m, state, args.lane)
@@ -1461,7 +1491,8 @@ def cmd_lanes(args):
     for name, rec in state["lanes"].items():
         handle = rec.get("label") or (str(rec["pid"]) if rec.get("pid") else "—")
         sess = (rec.get("session_ids") or
-                ["— (juno)" if rec.get("harness") == "juno" else "UNVERIFIED"])[0]
+                [f"— ({rec.get('harness')})" if rec.get("harness") in ("juno", "hermes")
+                 else "UNVERIFIED"])[0]
         print(f"{name:<22} {str(rec.get('harness')):<8} {str(rec.get('status')):<13} "
               f"{handle:<28} {sess}")
 
@@ -1483,7 +1514,7 @@ def cmd_logs(args):
         cmd = "tail -n 20 -f " + " ".join(sh_quote(p) for _n, p in logs)
         print(f"following {len(logs)} log(s) — Ctrl-C exits", file=sys.stderr)
         try:
-            subprocess.run([MAC_SSH, cmd])
+            subprocess.run(mac_argv(cmd))
         except KeyboardInterrupt:
             pass
         return
@@ -1576,7 +1607,8 @@ def cmd_watch(args):
 MISSION_TEMPLATE = """\
 # swarm mission — {name}
 # Harnesses: qwen (grok-local, local/free) · codex (ChatGPT Plus) ·
-#            Muse (Muse CLI) · acp (mcode-local over ACP) · juno (Juno herself)
+#            Muse (Muse CLI) · acp (mcode-local over ACP) ·
+#            juno (Juno herself) · hermes (Hermes, via the swarm plugin)
 mission: {name}
 # workspace: ~/workspace/swarm-missions/{name}   # default; uncomment to override
 defaults:
@@ -1631,7 +1663,7 @@ def cmd_init(args):
     print(f"mission {name} scaffolded:")
     print(f"  {ws}/mission.yaml   — edit lanes here")
     print(f"  {ws}/lanes/         — briefs / task files")
-    print(f"  {ws}/outputs/       — juno lane outputs land here")
+    print(f"  {ws}/outputs/       — orchestrator (juno/hermes) lane outputs land here")
     print(f"  {ws}/state.json     — lane state (managed by swarm)")
     print(f"  {ws}/events.jsonl   — append-only event log")
     print(f"next: swarm plan -f {ws}/mission.yaml")
@@ -1731,6 +1763,9 @@ def cmd_models(args):
 
 
 def cmd_harnesses(args):
+    print(f"transport: {transport()}"
+          + (" (CLI is running on the Mac; Mac commands execute locally)"
+             if transport() == "local" else " (Mac reached via ~/bin/mac-ssh)"))
     script = "\n".join([
         "echo '@@CODEX'",
         "export PATH=\"/opt/homebrew/bin:$HOME/.npm-global/bin:$PATH\"; codex login status 2>&1 | head -2; "
@@ -1769,6 +1804,7 @@ def cmd_harnesses(args):
     print(f"{'✓' if 'MCODE_OK' in acp_s else '✗'} acp        — mcode-local "
           f"{'present' if 'MCODE_OK' in acp_s else 'MISSING'} ({acp_s.splitlines()[-1] if acp_s else ''})")
     print("✓ juno       — via Juno: juno lanes are written to juno-manifest.json for Juno to spawn")
+    print("✓ hermes     — via Hermes: hermes lanes are written to hermes-manifest.json for Hermes to spawn")
 
 
 # ------------------------------------------------------------------- main ---

@@ -98,6 +98,9 @@ Mission files may be `.yaml`, `.toml`, or `.json` (chosen by extension).
 - **juno** — a CLI cannot launch Juno. Juno lanes are written to
   `juno-manifest.json` in the workspace and printed at deploy time for
   Juno to spawn herself.
+- **hermes** — the mirror image: a CLI cannot launch Hermes either.
+  Hermes lanes are written to `hermes-manifest.json` for Hermes to
+  work itself (see *Hermes as orchestrator* below).
 
 ## Monitoring (Juno sees everything)
 
@@ -197,6 +200,61 @@ recorded pids/labels**.
 - Briefs and runners are written to the Mac as base64 payloads — no shell
   quoting surprises from brief content.
 
+## Hermes as orchestrator
+
+Juno is not the only orchestrator. **Hermes runs the same CLI from
+the Mac side** and can plan, deploy, monitor, stop and restart
+missions itself — the two orchestrators share one state on disk
+(`state.json`, `events.jsonl`, the STOPPED flags), so a mission
+either one starts is fully visible and controllable by the other.
+
+**Local transport.** With `SWARM_TRANSPORT=local`, every `mac()`
+script executes via `/bin/bash -c` on the machine the CLI is running
+on instead of through `~/bin/mac-ssh`, and Mac paths
+(`/Users/duckets/swarm-missions/<mission>`) are used as-is. Default
+(unset) is `ssh` — the VM control plane is unchanged. A mission
+Hermes deploys keeps its control plane in the Mac's
+`~/workspace/swarm-missions/<mission>/` and its execution dir in
+`~/swarm-missions/<mission>/`, same split as always.
+
+**The plugin** (`hermes-plugin/`, built to the same pattern as the
+Hermes Unsloth plugin: `plugin.yaml` manifest v2 + `__init__.py`
+registry + `tools.py` handlers returning JSON strings) registers ten
+tools, each a thin wrapper over one CLI call with
+`SWARM_TRANSPORT=local` forced — no swarm logic is reimplemented:
+
+| Tool | Does |
+|---|---|
+| `swarm_harnesses` | harness connection status + active transport |
+| `swarm_models` | selectable models per harness (LM Studio list is live) |
+| `swarm_plan` | validate a mission file, print the wave tree |
+| `swarm_deploy` | launch lanes wave by wave |
+| `swarm_status` | live per-lane status tree with session evidence + alerts |
+| `swarm_watch_snapshot` | one `status --json` pass, returned as structured JSON |
+| `swarm_logs` | lane logs, per lane or all |
+| `swarm_stop` | one lane, one mission, or `--all` (+ the global Swarm Watch flag) |
+| `swarm_restart` | stop + relaunch one lane (`fresh` archives its old output) |
+| `swarm_resume` | explicitly clear stop flags — the only way back from a stop |
+
+Timeouts are generous (deploys/restarts 900s by default) and
+configurable: Hermes settings (`swarm_cli`, `swarm_timeout`) →
+`$SWARM_CLI_PATH` / `$SWARM_TIMEOUT` → the plugin's
+`local_config.json` → `~/swarm-cli/swarm`. The plugin also ships a
+`swarm-orchestration` skill with the operating playbook.
+
+**Hermes lanes.** A lane with `harness: hermes` is never launched
+by the CLI: deploy writes it to `hermes-manifest.json` in the
+mission workspace, and Hermes works it itself and writes the lane's
+output file — status then marks it done, exactly like a `juno`
+lane and `juno-manifest.json`.
+
+**Install locations** (same as the Unsloth plugin occupies): the
+CLI tree at `~/swarm-cli/` on the Mac (`swarm` executable), and the
+plugin at `~/.hermes/plugins/swarm` plus
+`~/.hermes/profiles/unsloth-manager/plugins/swarm`. **The plugin
+loads on the next Hermes gateway start** — installing it does not
+restart the gateway; that's Duckets' call, as always.
+
 ## Files
 
 ```
@@ -207,5 +265,11 @@ swarm-cli/
 ├── examples/
 │   ├── mission.example.yaml # mixed-harness example mission
 │   └── lanes/items.txt      # sample inputs_file so the example plans as-is
+├── hermes-plugin/           # Hermes plugin: swarm as a Hermes toolset
+│   ├── plugin.yaml          # manifest (v2), mirrors the Unsloth plugin
+│   ├── __init__.py          # tool registry (register(ctx), preflight-checked)
+│   ├── tools.py             # schemas + handlers — thin wrappers over the CLI
+│   ├── skills/swarm-orchestration/SKILL.md
+│   └── tests/test_plugin.py # plain-python tests (stubbed subprocess)
 └── README.md
 ```
