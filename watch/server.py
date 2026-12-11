@@ -51,6 +51,7 @@ def mac_snapshot():
         "[ -e \"$f\" ] && echo \"$(basename $f)|$(stat -f %m \"$f\")|$(wc -l < \"$f\")\"; done; "
         "echo \"procs|$(pgrep -f 'qwen-lane/p2-prompt' | wc -l | tr -d ' ')\"; "
         "echo \"prompts|$(ls ~/qwen-lane/p2-prompt-b*.txt 2>/dev/null | wc -l | tr -d ' ')\"; "
+        "echo \"codexprocs|$(pgrep -f 'codex [e]xec' | wc -l | tr -d ' ')\"; "
         "echo ---LANEM4---; head -1 /tmp/lanem4/STATUS 2>/dev/null; "
         "echo \"logtail|$(tail -1 /tmp/lanem4/orchestrator.log 2>/dev/null | tr '|' '/')\"; "
         "echo ---DISK---; df -g ~ | tail -1 | awk '{print $4}'; "
@@ -102,6 +103,8 @@ def mac_snapshot():
             parts = line.split("|")
             if parts[0] == "procs":
                 data["qwenlane"]["procs"] = int(parts[1])
+            elif parts[0] == "codexprocs":
+                data["qwenlane"]["codex_procs"] = int(parts[1])
             elif parts[0] == "prompts":
                 data["qwenlane"]["prompts"] = int(parts[1])
             elif len(parts) == 3:
@@ -172,7 +175,8 @@ def build_state():
     research_done = "codex-research-hunks.md" in mf
     research_working = ("codex-research-hunks.log" in mf and not research_done
                         and now - mf.get("codex-research-hunks.log", {}).get("mtime", 0) < 600)
-    codex_status = "working" if research_working else "active"
+    _codex_procs = (mac.get("qwenlane") or {}).get("codex_procs", 0)
+    codex_status = "working" if (research_working or _codex_procs > 0) else "done"
     codex_task = ("Researching: are the 879 corrupt hunks upstream or pipeline-made?"
                   if research_working else "Audit rounds complete" if rounds else "Standing by")
     members.append(member("codex", "Codex", "codex", "Grounding & verification team",
@@ -302,6 +306,7 @@ def build_state():
                     "render-v4.7-minicpm5.jsonl", "adj-lane-m3a.jsonl", "adj-lane-m4.jsonl",
                     "screen-lane-s1.jsonl", "screen-lane-s2.jsonl", "screen-lane-s3.jsonl",
                     "screen-lane-qwen.jsonl", "screen-lane-qwen3.jsonl", "screen-lane-qwen4.jsonl",
+                    "screen-lane-qwen2.jsonl",
                     "adj-lane-m1.jsonl", "adj-lane-m2.jsonl"}
     try:
         for _fn in sorted(os.listdir(VM_DIR)):
@@ -346,6 +351,13 @@ def build_state():
                 continue
             _prev = _reg.get(_m["id"], {})
             _reg[_m["id"]] = {"done": bool(_prev.get("done")) or _m["status"] == "done"}
+        # Alias merge: screen-lane-qwen2 was g1's output file wearing a second
+        # member costume — fold its registry entry into the canonical lane.
+        if "auto-screen-lane-qwen2" in _reg:
+            # Delete ONLY — never OR its state into g1: the alias's done flag
+            # came from file-freshness guessing and falsely latched g1 done
+            # at 32/32 while g1 was still working (caught 2026-12-10 21:16).
+            del _reg["auto-screen-lane-qwen2"]
         with open(_reg_path, "w") as _wf:
             json.dump(_reg, _wf)
         _leaf_total = len(_reg)
@@ -359,7 +371,8 @@ def build_state():
     _CAP = 30
     if len(members) > _CAP:
         _parent_ids = {str(m["parent"]) for m in members if m.get("parent")}
-        _keep = [m for m in members if m["id"] in _parent_ids or m["status"] != "done"]
+        _FAMILY = {"juno", "codex", "qwen", "muse"}
+        _keep = [m for m in members if m["id"] in _parent_ids or m["id"] in _FAMILY or m["status"] != "done"]
         _done_leaves = [m for m in members if m["id"] not in _parent_ids and m["status"] == "done"]
         _slots = max(0, _CAP - len(_keep))
         _kept_ids = {m["id"] for m in _keep} | {m["id"] for m in _done_leaves[-_slots:]} if _slots else {m["id"] for m in _keep}
@@ -458,7 +471,8 @@ def build_state():
     if _q.get("total"):
         insights.append({"level": "info", "title": f"{_q['total']} flags waiting in the adjudication queue",
                          "detail": _q.get("detail", ""), "action": _q.get("action")})
-    _working = [mm["name"] for mm in members if mm["status"] == "working"]
+    _pids_w = {str(mm["parent"]) for mm in members if mm.get("parent")}
+    _working = [mm["name"] for mm in members if mm["status"] == "working" and mm["id"] not in _pids_w]
     if _working:
         insights.append({"level": "info", "title": "In motion right now: " + ", ".join(_working[:4]),
                          "detail": "Everything else on the board has landed.", "action": None})
