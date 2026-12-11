@@ -273,6 +273,8 @@ def build_state():
         _m4stat = _lm4.get("status", "")
         if "ALL_DONE" in _m4stat:
             _st4, _out4 = "done", "queue complete"
+        elif "QUOTA_HALT" in _m4stat:
+            _st4, _out4 = "done", _m4stat
         elif "starting batch" in _m4log or ("batch" in _m4log and "done" in _m4log):
             _st4, _out4 = "working", _m4log
         else:
