@@ -842,18 +842,83 @@ function statTiles(data){
 }
 /* ---------- executive briefing: verdict banner + insight cards ---------- */
 var VERDICT_LABEL = {blocked:"Blocked", attention:"Attention", active:"Active"};
+/* The briefing cards the reader should actually see. The feed builds these,
+   but a stale or mixed-generation snapshot can carry cards that are no
+   longer true — the same failure that left a red BLOCKED card announcing
+   finished batches and an "in motion" card naming one lane three times.
+   So the page re-checks every card against the live member list and the
+   clock before rendering:
+   - a card whose "until" has passed is dropped (expired blockers);
+   - duplicate cards (same level + title) render once;
+   - the "In motion right now" card is rebuilt from the members that are
+     genuinely working leaf lanes right now — coordinators and parents
+     don't count — and dropped entirely when nothing is moving. */
+function insightExpired(x, nowSec){
+  var u = x ? x.until : null;
+  if(u==null || u==="") return false;
+  var t = (typeof u==="number") ? u : (isNaN(Number(u)) ? Date.parse(String(u))/1000 : Number(u));
+  return !isNaN(t) && t>0 && t < nowSec;
+}
+function visibleInsights(data){
+  var raw = (data && Array.isArray(data.insights)) ? data.insights.filter(function(x){ return x && typeof x==="object"; }) : [];
+  var nowSec = Math.floor(Date.now()/1000);
+  var members = (data && data.members) || [];
+  var parentIds={};
+  members.forEach(function(m){ if(m && m.parent!=null && m.parent!=="") parentIds[String(m.parent)]=true; });
+  var seenNames={}, workingNames=[];
+  members.forEach(function(m){
+    if(!m || m.status!=="working" || parentIds[String(m.id)]) return;
+    var nm=String(m.name||"");
+    if(nm && !seenNames[nm]){ seenNames[nm]=1; workingNames.push(nm); }
+  });
+  var seen={}, out=[];
+  raw.forEach(function(x){
+    if(insightExpired(x, nowSec)) return;
+    var title=String(x.title||"");
+    if(/^In motion right now:/i.test(title)){
+      if(!workingNames.length) return; // stale card — nothing is actually moving
+      x={level:x.level, title:"In motion right now: "+workingNames.slice(0,4).join(", "), detail:x.detail, action:x.action};
+      title=x.title;
+    }
+    var key=String(x.level||"").toLowerCase()+"|"+title;
+    if(seen[key]) return;
+    seen[key]=1; out.push(x);
+  });
+  return out;
+}
 function verdictOf(data){
   var v = data && data.verdict;
-  if(!v || typeof v!=="object") return null;
-  var status = String(v.status||"").toLowerCase();
-  var headline = String(v.headline||"").trim();
-  if(!headline || !VERDICT_LABEL[status]) return null;
-  return {status:status, headline:headline};
+  var feed = null;
+  if(v && typeof v==="object"){
+    var status = String(v.status||"").toLowerCase();
+    var headline = String(v.headline||"").trim();
+    if(headline && VERDICT_LABEL[status]) feed = {status:status, headline:headline};
+  }
+  // Cross-check the banner against the cards that survive filtering, the
+  // way the feed itself derives it: banner and briefing can never again
+  // contradict each other. A visible blocked card forces a blocked banner;
+  // a blocked banner with no surviving blocked card was stale and is
+  // re-derived from what's actually on the board.
+  var ins = visibleInsights(data);
+  for(var i=0;i<ins.length;i++){
+    if(String(ins[i].level||"").toLowerCase()==="blocked")
+      return {status:"blocked", headline:"Blocked: "+String(ins[i].title||"")};
+  }
+  if(feed && feed.status!=="blocked") return feed;
+  if(feed && feed.status==="blocked"){
+    var nd=ins.filter(function(x){ return String(x.level||"").toLowerCase()==="decision"; }).length;
+    if(nd) return {status:"attention", headline:"On track — "+nd+" item(s) waiting on you"};
+    return {status:"active", headline:"On track — certification path is clear"};
+  }
+  return feed;
 }
 function updateVerdictVisibility(){
   var b=document.getElementById("verdictBanner");
   if(!b) return;
-  b.style.display = (currentTab==="3d" && verdictOf(state.data)) ? "flex" : "none";
+  // The verdict is the briefing's headline — it belongs on the Briefing tab
+  // too, not only over the 3D stage (it used to vanish the moment the reader
+  // opened the page it summarises).
+  b.style.display = ((currentTab==="3d" || currentTab==="briefing") && verdictOf(state.data)) ? "flex" : "none";
 }
 function renderVerdict(data){
   var b=document.getElementById("verdictBanner");
@@ -871,7 +936,11 @@ var INSIGHT_COLOR = {blocked:"#f87171", decision:"#fbbf24", risk:"#fb923c", prog
 function renderBriefing(data){
   var list=document.getElementById("briefingList");
   var empty=document.getElementById("briefingEmpty");
-  var raw = (data && Array.isArray(data.insights)) ? data.insights.filter(function(x){ return x && typeof x==="object"; }) : [];
+  var raw = visibleInsights(data);
+  // Say which empty this is: no feed yet is not the same as a feed that
+  // published no briefing (the old text claimed the latter either way).
+  empty.textContent = data ? "No insights right now — the feed hasn't published a briefing yet."
+                           : "Waiting for the swarm feed — the briefing fills in from /api/swarm when it reports.";
   var sorted = raw.map(function(x,i){ return {x:x, i:i}; }).sort(function(a,b){
     var la = INSIGHT_ORDER[String(a.x.level||"").toLowerCase()], lb = INSIGHT_ORDER[String(b.x.level||"").toLowerCase()];
     la = (la==null?5:la); lb = (lb==null?5:lb);
@@ -990,25 +1059,80 @@ var LOG_LEVELS={
   warn:{color:"#fbbf24", label:"WARN"},
   alert:{color:"#f87171", label:"ALERT"}
 };
+var logSig="";
+function logRowKey(e){
+  // Compact anchor key (timestamp + text hash) — the full entry text does
+  // not belong in a DOM attribute.
+  var t=String(e.text==null?"":e.text), h=5381;
+  for(var i=0;i<t.length;i++){ h=((h*33)^t.charCodeAt(i))>>>0; }
+  return (e.ts||0)+"-"+h.toString(36)+"-"+t.length;
+}
 function renderLog(data){
   var list=document.getElementById("logList");
   var empty=document.getElementById("logEmpty");
   var count=document.getElementById("logCount");
   var raw=(data && Array.isArray(data.log)) ? data.log.filter(function(x){ return x && typeof x==="object"; }) : [];
+  // Two entry classes the feed itself dropped as misleading — a stale or
+  // mixed feed copy can still carry them, so the page filters them too:
+  // raw "… records on disk" file tallies (a file listing, not a timeline)
+  // and entries from throwaway test-drill missions (one's orphan alert
+  // once named a production lane).
+  var filtered=raw.filter(function(e){
+    var t=String(e.text==null?"":e.text);
+    if(/records on disk\.?$/i.test(t)) return false;
+    var mm=/^\[([^\]]+)\]/.exec(t);
+    if(mm && mm[1].toLowerCase().indexOf("test")!==-1) return false;
+    return true;
+  });
   // feed contract is newest first; sort defensively by ts like the events list
-  var entries=raw.slice().sort(function(a,b){ return (b.ts||0)-(a.ts||0); });
-  var st=list.scrollTop; // a poll refresh must not yank the reader back to the top
+  var sorted=filtered.slice().sort(function(a,b){ return (b.ts||0)-(a.ts||0); });
+  // The log merges several sources; the same landing can arrive twice.
+  // Print each distinct entry once (newest copy wins).
+  var seenTxt={}, entries=[];
+  sorted.forEach(function(e){
+    var t=String(e.text==null?"":e.text);
+    if(seenTxt[t]) return;
+    seenTxt[t]=1; entries.push(e);
+  });
+  empty.textContent = data ? "No log entries yet" : "Waiting for the swarm feed — log entries appear when it reports.";
   empty.style.display= entries.length? "none":"block";
   count.textContent= entries.length? entries.length+(entries.length===1?" entry":" entries") : "";
+  // Skip the DOM rebuild when nothing that would render has changed —
+  // the 5s poll and the 15s clock tick otherwise rebuild the whole list
+  // (killing the reader's selection and focus) just to say the same thing.
+  // The signature includes the relative-time labels, so a rebuild still
+  // happens the moment a label or an entry actually changes.
+  var sig=entries.map(function(e){ return logRowKey(e)+"~"+rel(e.ts); }).join("\n");
+  if(sig===logSig && (entries.length || !list.children.length)) return;
+  // Anchor the reader's place to a ROW, not a pixel offset: when new
+  // entries land at the top, a preserved scrollTop leaves everything
+  // under the reader shifted down by the new rows' height — the log's
+  // version of the orbit setback jerk. Remember which row sits at the
+  // eye line and put that same row back under it after the rebuild.
+  var st=list.scrollTop, anchorKey=null, anchorOff=0;
+  if(st>4 && list.children.length){
+    for(var i=0;i<list.children.length;i++){
+      var ch=list.children[i];
+      if(ch.offsetTop+ch.offsetHeight>st){ anchorKey=ch.getAttribute("data-k"); anchorOff=st-ch.offsetTop; break; }
+    }
+  }
   list.innerHTML=entries.map(function(e){
     var level=String(e.level||"").toLowerCase();
     if(!(level in LOG_LEVELS)) level="info";
     var lv=LOG_LEVELS[level];
-    return '<div class="logrow"><div class="logtime">'+esc(rel(e.ts))+'</div>'+
+    return '<div class="logrow" data-k="'+esc(logRowKey(e))+'"><div class="logtime">'+esc(rel(e.ts))+'</div>'+
       '<span class="logchip" style="color:'+lv.color+';border-color:'+lv.color+'66;background:'+lv.color+'14"><span class="logdot" style="background:'+lv.color+'"></span>'+lv.label+'</span>'+
       '<div class="logtext">'+esc(e.text==null?"":e.text)+'</div></div>';
   }).join("");
-  list.scrollTop=st;
+  logSig=sig;
+  var restored=false;
+  if(anchorKey){
+    var rows=list.children;
+    for(var j=0;j<rows.length;j++){
+      if(rows[j].getAttribute("data-k")===anchorKey){ list.scrollTop=rows[j].offsetTop+anchorOff; restored=true; break; }
+    }
+  }
+  if(!restored) list.scrollTop=st;
 }
 
 /* ---------- emergency stop (native button, bottom-center) ---------- */
